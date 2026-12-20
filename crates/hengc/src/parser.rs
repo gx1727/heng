@@ -1,0 +1,1664 @@
+//! 语法分析器：把 token 序列解析成 `ProgramAst`。
+//!
+//! 设计约束：**永不 panic**。遇到无法解析的内容时跳过该片段继续，产出尽可能完整的 AST。
+
+use crate::ast::*;
+use crate::lexer::{Token, TokenKind};
+
+pub struct Parser {
+    tokens: Vec<Token>,
+    idx: usize,
+}
+
+impl Parser {
+    pub fn new(tokens: Vec<Token>) -> Self {
+        Self { tokens, idx: 0 }
+    }
+
+    pub fn parse_program(&mut self) -> ProgramAst {
+        let mut ast = ProgramAst::default();
+        loop {
+            match self.peek().kind {
+                TokenKind::Eof => break,
+                TokenKind::Ident(ref name) => {
+                    let name = name.clone();
+                    match name.as_str() {
+                        "type" => {
+                            if let Some(t) = self.parse_type_decl() {
+                                ast.types.push(t);
+                            }
+                        }
+                        "schema" => {
+                            let schemas = self.parse_schema_decl();
+                            ast.schemas.extend(schemas);
+                        }
+                        "state" => {
+                            if let Some(s) = self.parse_state_decl() {
+                                ast.states.push(s);
+                            }
+                        }
+                        "rule" => {
+                            if let Some(r) = self.parse_rule_decl() {
+                                ast.rules.push(r);
+                            }
+                        }
+                        _ => self.skip_to_recovery_point(),
+                    }
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+        ast
+    }
+
+    // ---------- token 游标辅助 ----------
+
+    fn peek(&self) -> &Token {
+        self.tokens
+            .get(self.idx)
+            .unwrap_or_else(|| self.eof_token())
+    }
+
+    fn eof_token(&self) -> &Token {
+        static EOF: std::sync::OnceLock<Token> = std::sync::OnceLock::new();
+        EOF.get_or_init(|| Token {
+            kind: TokenKind::Eof,
+            line: 1,
+        })
+    }
+
+    fn bump(&mut self) -> Token {
+        let t = self.peek().clone();
+        if self.idx < self.tokens.len() {
+            self.idx += 1;
+        }
+        t
+    }
+
+    fn at_ident(&self, name: &str) -> bool {
+        matches!(&self.peek().kind, TokenKind::Ident(s) if s == name)
+    }
+
+    fn expect_ident(&mut self) -> Option<(String, usize)> {
+        match self.peek().kind {
+            TokenKind::Ident(ref s) => {
+                let line = self.peek().line;
+                let s = s.clone();
+                self.bump();
+                Some((s, line))
+            }
+            _ => None,
+        }
+    }
+
+    /// 跳到下一个可恢复点：语句结束 `;` 或块结束 `}`。
+    fn skip_to_recovery_point(&mut self) {
+        let mut depth = 0i32;
+        loop {
+            match self.peek().kind {
+                TokenKind::Eof => return,
+                TokenKind::LBrace => {
+                    depth += 1;
+                    self.bump();
+                }
+                TokenKind::RBrace => {
+                    if depth == 0 {
+                        return;
+                    }
+                    depth -= 1;
+                    self.bump();
+                }
+                TokenKind::Semi if depth == 0 => {
+                    self.bump();
+                    return;
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    /// 若当前位置是 `(`，收集到配对的 `)` 为止的所有 token（不含这对括号）。
+    fn collect_paren_block(&mut self) -> Option<Vec<Token>> {
+        if !matches!(self.peek().kind, TokenKind::LParen) {
+            return None;
+        }
+        self.bump();
+        let mut out = Vec::new();
+        let mut depth = 0i32;
+        loop {
+            match self.peek().kind {
+                TokenKind::Eof => break,
+                TokenKind::LParen => {
+                    depth += 1;
+                    out.push(self.bump());
+                }
+                TokenKind::RParen => {
+                    if depth == 0 {
+                        self.bump();
+                        break;
+                    }
+                    depth -= 1;
+                    out.push(self.bump());
+                }
+                _ => out.push(self.bump()),
+            }
+        }
+        Some(out)
+    }
+
+    /// 若当前位置是 `{`，收集到配对的 `}` 为止的所有 token（不含这对大括号）。
+    /// 返回 `None` 表示当前位置不是 `{`。
+    fn collect_brace_block(&mut self) -> Option<Vec<Token>> {
+        if !matches!(self.peek().kind, TokenKind::LBrace) {
+            return None;
+        }
+        self.bump();
+        let mut out = Vec::new();
+        let mut depth = 0i32;
+        loop {
+            match self.peek().kind {
+                TokenKind::Eof => break,
+                TokenKind::LBrace => {
+                    depth += 1;
+                    out.push(self.bump());
+                }
+                TokenKind::RBrace => {
+                    if depth == 0 {
+                        self.bump();
+                        break;
+                    }
+                    depth -= 1;
+                    out.push(self.bump());
+                }
+                _ => out.push(self.bump()),
+            }
+        }
+        Some(out)
+    }
+
+    // ---------- 声明解析 ----------
+
+    pub fn parse_type_decl(&mut self) -> Option<TypeDecl> {
+        let line = self.peek().line;
+        self.bump(); // `type`
+        let (name, _) = self.expect_ident()?;
+        if !matches!(self.peek().kind, TokenKind::Equals) {
+            self.skip_to_recovery_point();
+            return None;
+        }
+        self.bump(); // `=`
+        let kind = self.parse_type_kind()?;
+        // 允许尾随分号。
+        if matches!(self.peek().kind, TokenKind::Semi) {
+            self.bump();
+        }
+        Some(TypeDecl { name, kind, line })
+    }
+
+    fn parse_type_kind(&mut self) -> Option<TypeKind> {
+        let (base, _) = self.expect_ident()?;
+        match base.as_str() {
+            "Int" => {
+                let args = self.parse_named_args();
+                Some(TypeKind::Int {
+                    min: args.get("min").and_then(|v| v.parse::<i64>().ok()),
+                    max: args.get("max").and_then(|v| v.parse::<i64>().ok()),
+                })
+            }
+            "Decimal" => {
+                let args = self.parse_named_args();
+                Some(TypeKind::Decimal {
+                    currency: args.get("cur").cloned().unwrap_or_default(),
+                    scale: args
+                        .get("scale")
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(2),
+                    min: args.get("min").and_then(|v| v.parse::<i64>().ok()),
+                    max: args.get("max").and_then(|v| v.parse::<i64>().ok()),
+                })
+            }
+            "Id" => {
+                // `Id<Entity>`
+                if matches!(self.peek().kind, TokenKind::Lt) {
+                    self.bump();
+                }
+                let (entity, _) = self.expect_ident()?;
+                if matches!(self.peek().kind, TokenKind::Gt) {
+                    self.bump();
+                }
+                Some(TypeKind::Id { entity })
+            }
+            other => Some(TypeKind::Alias {
+                target: other.to_string(),
+            }),
+        }
+    }
+
+    /// 解析 `(name: value, ...)` 形式的具名参数。
+    fn parse_named_args(&mut self) -> std::collections::HashMap<String, String> {
+        let mut out = std::collections::HashMap::new();
+        if !matches!(self.peek().kind, TokenKind::LParen) {
+            return out;
+        }
+        self.bump();
+        loop {
+            match self.peek().kind {
+                TokenKind::RParen => {
+                    self.bump();
+                    break;
+                }
+                TokenKind::Eof => break,
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                _ => {
+                    let key = match self.expect_ident() {
+                        Some((k, _)) => k,
+                        None => {
+                            self.bump();
+                            continue;
+                        }
+                    };
+                    let mut value = String::new();
+                    if matches!(self.peek().kind, TokenKind::Colon) {
+                        self.bump();
+                        value = self.read_value_text();
+                    }
+                    out.insert(key, value);
+                }
+            }
+        }
+        out
+    }
+
+    /// 读取一个值（数字字面量或标识符），返回其文本。
+    fn read_value_text(&mut self) -> String {
+        match self.peek().kind {
+            TokenKind::NumberLit(ref s) => {
+                let s = s.clone();
+                self.bump();
+                s
+            }
+            TokenKind::Ident(ref s) => {
+                let s = s.clone();
+                self.bump();
+                s
+            }
+            TokenKind::StringLit(ref s) => {
+                let s = s.clone();
+                self.bump();
+                s
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// 解析 `schema { Entity { field: Type; ... } ... }`，返回全部实体声明。
+    pub fn parse_schema_decl(&mut self) -> Vec<SchemaDecl> {
+        self.bump(); // `schema`
+        let body = match self.collect_brace_block() {
+            Some(b) => b,
+            None => return Vec::new(),
+        };
+        let mut schemas = Vec::new();
+        let mut sub = Parser::new(body);
+        while !matches!(sub.peek().kind, TokenKind::Eof) {
+            let (entity, ent_line) = match sub.expect_ident() {
+                Some(v) => v,
+                None => {
+                    sub.bump();
+                    continue;
+                }
+            };
+            let fields_body = match sub.collect_brace_block() {
+                Some(b) => b,
+                None => {
+                    // 无字段体，跳过本实体。
+                    continue;
+                }
+            };
+            let mut fields = Vec::new();
+            let mut fsub = Parser::new(fields_body);
+            while !matches!(fsub.peek().kind, TokenKind::Eof) {
+                let (fname, fline) = match fsub.expect_ident() {
+                    Some(v) => v,
+                    None => {
+                        fsub.bump();
+                        continue;
+                    }
+                };
+                let mut ty = String::new();
+                if matches!(fsub.peek().kind, TokenKind::Colon) {
+                    fsub.bump();
+                    ty = fsub.read_type_text();
+                }
+                if matches!(fsub.peek().kind, TokenKind::Semi) {
+                    fsub.bump();
+                }
+                fields.push(SchemaField {
+                    name: fname,
+                    ty,
+                    line: fline,
+                });
+            }
+            schemas.push(SchemaDecl {
+                entity,
+                fields,
+                line: ent_line,
+            });
+        }
+        schemas
+    }
+
+    pub fn parse_state_decl(&mut self) -> Option<StateDecl> {
+        let line = self.peek().line;
+        self.bump(); // `state`
+        let (name, _) = self.expect_ident()?;
+        let body = self.collect_brace_block()?;
+        let mut variants = Vec::new();
+        let mut transitions = Vec::new();
+        let mut sub = Parser::new(body);
+        while !matches!(sub.peek().kind, TokenKind::Eof) {
+            if sub.at_ident("transitions") {
+                sub.bump();
+                if let Some(tbody) = sub.collect_brace_block() {
+                    let mut tsub = Parser::new(tbody);
+                    while !matches!(tsub.peek().kind, TokenKind::Eof) {
+                        let from = match tsub.expect_ident() {
+                            Some((f, _)) => f,
+                            None => {
+                                tsub.bump();
+                                continue;
+                            }
+                        };
+                        if matches!(tsub.peek().kind, TokenKind::Arrow) {
+                            tsub.bump();
+                        }
+                        let (to, tline) = match tsub.expect_ident() {
+                            Some((t, l)) => (t, l),
+                            None => {
+                                tsub.bump();
+                                continue;
+                            }
+                        };
+                        if matches!(tsub.peek().kind, TokenKind::Semi) {
+                            tsub.bump();
+                        }
+                        transitions.push(TransitionEdge {
+                            from,
+                            to,
+                            line: tline,
+                        });
+                    }
+                }
+                continue;
+            }
+            let (variant, _) = match sub.expect_ident() {
+                Some(v) => v,
+                None => {
+                    sub.bump();
+                    continue;
+                }
+            };
+            if matches!(sub.peek().kind, TokenKind::Semi) {
+                sub.bump();
+            }
+            variants.push(variant);
+        }
+        Some(StateDecl {
+            name,
+            variants,
+            transitions,
+            line,
+        })
+    }
+
+    // ---------- rule 解析 ----------
+
+    pub fn parse_rule_decl(&mut self) -> Option<RuleDecl> {
+        let line = self.peek().line;
+        self.bump(); // `rule`
+        let (name, _) = self.expect_ident()?;
+        let params = self.parse_rule_params();
+        let mut return_type = None;
+        if matches!(self.peek().kind, TokenKind::Colon) {
+            self.bump();
+            return_type = Some(self.read_type_text());
+        }
+        let body = self.collect_brace_block()?;
+
+        let mut rule = RuleDecl {
+            name,
+            line,
+            params,
+            return_type,
+            intent: None,
+            idempotency: None,
+            context_bindings: Vec::new(),
+            contract: None,
+            effects: Vec::new(),
+            transitions: Vec::new(),
+            db_writes: Vec::new(),
+            outbox_calls: Vec::new(),
+            transactions: Vec::new(),
+        };
+
+        let mut sub = Parser::new(body);
+        let mut seen_context = false;
+        while !matches!(sub.peek().kind, TokenKind::Eof) {
+            match &sub.peek().kind {
+                TokenKind::Ident(kw) => {
+                    let kw = kw.clone();
+                    match kw.as_str() {
+                        "intent" => {
+                            sub.bump();
+                            if let Some(b) = sub.collect_brace_block() {
+                                let mut text = String::new();
+                                for t in &b {
+                                    if let TokenKind::StringLit(s) = &t.kind {
+                                        if !text.is_empty() {
+                                            text.push(' ');
+                                        }
+                                        text.push_str(s);
+                                    }
+                                }
+                                rule.intent = Some(text);
+                            }
+                        }
+                        "idempotency" => {
+                            sub.bump();
+                            let decl_line = sub.peek().line;
+                            if let Some(b) = sub.collect_brace_block() {
+                                let d = parse_idempotency_block(&b, decl_line, seen_context);
+                                rule.idempotency = Some(d);
+                            }
+                        }
+                        "context" => {
+                            sub.bump();
+                            seen_context = true;
+                            if let Some(b) = sub.collect_brace_block() {
+                                rule.context_bindings = parse_context_bindings(&b);
+                            }
+                        }
+                        "contract" => {
+                            sub.bump();
+                            if let Some(b) = sub.collect_brace_block() {
+                                rule.contract = Some(parse_contract_block(&b));
+                            }
+                        }
+                        "effects" => {
+                            sub.bump();
+                            if let Some(b) = sub.collect_brace_block() {
+                                rule.effects = parse_effects_block(&b);
+                            }
+                        }
+                        "impl" => {
+                            sub.bump();
+                            // 可选的 `@ai` 标记。
+                            if matches!(sub.peek().kind, TokenKind::At) {
+                                sub.bump();
+                                // `@ai` 中的标记名
+                                if matches!(sub.peek().kind, TokenKind::Ident(_)) {
+                                    sub.bump();
+                                }
+                            }
+                            if let Some(b) = sub.collect_brace_block() {
+                                scan_impl_block(&b, &mut rule);
+                            }
+                        }
+                        _ => {
+                            sub.bump();
+                        }
+                    }
+                }
+                _ => {
+                    sub.bump();
+                }
+            }
+        }
+        Some(rule)
+    }
+
+    fn parse_rule_params(&mut self) -> Vec<Param> {
+        let mut out = Vec::new();
+        if !matches!(self.peek().kind, TokenKind::LParen) {
+            return out;
+        }
+        self.bump();
+        loop {
+            match self.peek().kind {
+                TokenKind::RParen => {
+                    self.bump();
+                    break;
+                }
+                TokenKind::Eof => break,
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                _ => {
+                    let (pname, _) = match self.expect_ident() {
+                        Some(v) => v,
+                        None => {
+                            self.bump();
+                            continue;
+                        }
+                    };
+                    let mut ty = String::new();
+                    if matches!(self.peek().kind, TokenKind::Colon) {
+                        self.bump();
+                        ty = self.read_type_text();
+                    }
+                    let mut default = None;
+                    if matches!(self.peek().kind, TokenKind::Equals) {
+                        self.bump();
+                        if let TokenKind::NumberLit(ref s) = self.peek().kind {
+                            default = s.parse::<i64>().ok();
+                            self.bump();
+                        }
+                    }
+                    out.push(Param {
+                        name: pname,
+                        ty,
+                        default,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// 读取类型文本，支持 `Option<Sku>`、`Result<A, B>`、`Id<Sku>` 等。
+    fn read_type_text(&mut self) -> String {
+        let mut text = String::new();
+        if let TokenKind::Ident(s) = &self.peek().kind {
+            let s = s.clone();
+            self.bump();
+            text.push_str(&s);
+            if !matches!(self.peek().kind, TokenKind::Lt) {
+                return text;
+            }
+            // 泛型：读入 `<...>`
+            self.bump();
+            text.push('<');
+            let mut depth = 1i32;
+            while depth > 0 {
+                match &self.peek().kind {
+                    TokenKind::Lt => {
+                        depth += 1;
+                        self.bump();
+                    }
+                    TokenKind::Gt => {
+                        depth -= 1;
+                        self.bump();
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    TokenKind::Ident(s) => {
+                        let s = s.clone();
+                        self.bump();
+                        text.push_str(&s);
+                        if depth == 1 && matches!(self.peek().kind, TokenKind::Comma) {
+                            self.bump();
+                            text.push_str(", ");
+                        }
+                    }
+                    TokenKind::Comma => {
+                        self.bump();
+                        text.push_str(", ");
+                    }
+                    TokenKind::Eof => break,
+                    _ => {
+                        self.bump();
+                    }
+                }
+            }
+            text.push('>');
+        }
+        text
+    }
+}
+
+// ---------- 块级解析辅助 ----------
+
+fn parse_idempotency_block(
+    tokens: &[Token],
+    line: usize,
+    appeared_after_context: bool,
+) -> IdempotencyDecl {
+    let mut decl = IdempotencyDecl {
+        has_key: false,
+        key_fields: Vec::new(),
+        has_replay_previous: false,
+        line,
+        appeared_after_context,
+    };
+    let mut sub = Parser::new(tokens.to_vec());
+    while !matches!(sub.peek().kind, TokenKind::Eof) {
+        let (key, _) = match sub.expect_ident() {
+            Some(v) => v,
+            None => {
+                sub.bump();
+                continue;
+            }
+        };
+        if matches!(sub.peek().kind, TokenKind::Colon) {
+            sub.bump();
+        }
+        match key.as_str() {
+            "key" => {
+                decl.has_key = true;
+                // `(a, b)`
+                if matches!(sub.peek().kind, TokenKind::LParen) {
+                    sub.bump();
+                    loop {
+                        match sub.peek().kind {
+                            TokenKind::RParen => {
+                                sub.bump();
+                                break;
+                            }
+                            TokenKind::Comma => {
+                                sub.bump();
+                            }
+                            TokenKind::Eof => break,
+                            TokenKind::Ident(ref s) => {
+                                let s = s.clone();
+                                sub.bump();
+                                decl.key_fields.push(s);
+                            }
+                            _ => {
+                                sub.bump();
+                            }
+                        }
+                    }
+                }
+            }
+            "replay" => {
+                // `return_previous_result`
+                if let Some((v, _)) = sub.expect_ident() {
+                    decl.has_replay_previous = v == "return_previous_result";
+                }
+            }
+            _ => {
+                // 其他键（match_fields / on_mismatch）跳过其值。
+                skip_value(&mut sub);
+            }
+        }
+    }
+    decl
+}
+
+/// 跳过一个具名项的值（直到 `;` 或块尾）。
+fn skip_value(sub: &mut Parser) {
+    loop {
+        match sub.peek().kind {
+            TokenKind::Semi => {
+                sub.bump();
+                return;
+            }
+            TokenKind::Eof => return,
+            TokenKind::LBrace => {
+                sub.collect_brace_block();
+                return;
+            }
+            TokenKind::LParen => {
+                sub.bump();
+                let mut depth = 1;
+                while depth > 0 {
+                    match sub.peek().kind {
+                        TokenKind::LParen => {
+                            depth += 1;
+                            sub.bump();
+                        }
+                        TokenKind::RParen => {
+                            depth -= 1;
+                            sub.bump();
+                        }
+                        TokenKind::Eof => break,
+                        _ => {
+                            sub.bump();
+                        }
+                    }
+                }
+            }
+            _ => {
+                sub.bump();
+            }
+        }
+    }
+}
+
+fn parse_context_bindings(tokens: &[Token]) -> Vec<ContextBinding> {
+    let mut out = Vec::new();
+    let mut sub = Parser::new(tokens.to_vec());
+    while !matches!(sub.peek().kind, TokenKind::Eof) {
+        let (name, line) = match sub.expect_ident() {
+            Some(v) => v,
+            None => {
+                sub.bump();
+                continue;
+            }
+        };
+        // 可选的类型标注 `name: Option<Sku> = expr;`
+        if matches!(sub.peek().kind, TokenKind::Colon) {
+            sub.bump();
+            let _ = sub.read_type_text();
+        }
+        let mut expr_text = String::new();
+        if matches!(sub.peek().kind, TokenKind::Equals) {
+            sub.bump();
+            expr_text = read_expr_text(&mut sub);
+        }
+        if matches!(sub.peek().kind, TokenKind::Semi) {
+            sub.bump();
+        }
+        let (entity, method) = extract_db_call(&expr_text);
+        out.push(ContextBinding {
+            name,
+            expr_text,
+            entity,
+            method,
+            line,
+        });
+    }
+    out
+}
+
+/// 从表达式文本中提取 `db.<Entity>.<method>` 形式的调用。
+fn extract_db_call(expr: &str) -> (Option<String>, Option<String>) {
+    let mut entity = None;
+    let mut method = None;
+    for (idx, c) in expr.char_indices() {
+        if c != 'd' {
+            continue;
+        }
+        if !expr[idx..].starts_with("db.") {
+            continue;
+        }
+        let rest = &expr[idx + 3..];
+        let ent_end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if ent_end == 0 {
+            continue;
+        }
+        let ent = &rest[..ent_end];
+        let after = &rest[ent_end..];
+        if let Some(m) = after.strip_prefix('.') {
+            let m_end = m
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(m.len());
+            if m_end > 0 {
+                method = Some(m[..m_end].to_string());
+            }
+        }
+        entity = Some(ent.to_string());
+        break;
+    }
+    (entity, method)
+}
+
+/// 读取一个表达式并重建为文本。
+/// 重建规则：`db.Sku.get(sku_id)` 这类调用不得在 `.` 两侧加空格，
+/// 否则后续 `db.<Entity>.<method>` 的文本提取会失败。
+fn read_expr_text(sub: &mut Parser) -> String {
+    let mut toks = Vec::new();
+    loop {
+        match &sub.peek().kind {
+            TokenKind::Semi | TokenKind::Eof => break,
+            _ => toks.push(sub.bump()),
+        }
+    }
+    tokens_to_text(&toks)
+}
+
+/// 把 token 序列重建为文本。
+///
+/// 重建规则：`.` 两侧不留空格（否则 `db.Sku.get(...)` 会变成 `db . Sku . get(...)`，
+/// 后续基于文本的 `db.<Entity>.<method>` 提取会失败）；
+/// 其余标识符之间留一个空格。
+fn tokens_to_text(toks: &[Token]) -> String {
+    let mut out = String::new();
+    let mut prev: Option<TokenKind> = None;
+    for t in toks {
+        let kind = t.kind.clone();
+        let text = match &kind {
+            TokenKind::Ident(s) => s.clone(),
+            TokenKind::NumberLit(s) => s.clone(),
+            TokenKind::StringLit(s) => format!("\"{}\"", s),
+            TokenKind::Dot => ".".to_string(),
+            TokenKind::LParen => "(".to_string(),
+            TokenKind::RParen => ")".to_string(),
+            TokenKind::Comma => ",".to_string(),
+            TokenKind::Colon => ":".to_string(),
+            TokenKind::LBrace => "{".to_string(),
+            TokenKind::RBrace => "}".to_string(),
+            TokenKind::Arrow => "->".to_string(),
+            TokenKind::LBrack => "[".to_string(),
+            TokenKind::RBrack => "]".to_string(),
+            TokenKind::EqEq => "==".to_string(),
+            TokenKind::Ge => ">=".to_string(),
+            TokenKind::Le => "<=".to_string(),
+            TokenKind::Ne => "!=".to_string(),
+            TokenKind::AndAnd => "&&".to_string(),
+            TokenKind::OrOr => "||".to_string(),
+            TokenKind::Bang => "!".to_string(),
+            TokenKind::Plus => "+".to_string(),
+            TokenKind::Minus => "-".to_string(),
+            TokenKind::Star => "*".to_string(),
+            TokenKind::Slash => "/".to_string(),
+            TokenKind::Percent => "%".to_string(),
+            TokenKind::Lt => "<".to_string(),
+            TokenKind::Gt => ">".to_string(),
+            TokenKind::Semi => ";".to_string(),
+            TokenKind::Equals => "=".to_string(),
+            TokenKind::At => "@".to_string(),
+            TokenKind::Eof => continue,
+        };
+        let need_space = match prev {
+            None => false,
+            Some(TokenKind::Dot) => false,
+            Some(TokenKind::LParen) => false,
+            Some(TokenKind::Lt) => false,
+            Some(_) => !matches!(
+                kind,
+                TokenKind::Dot | TokenKind::RParen | TokenKind::Comma | TokenKind::Semi
+            ),
+        };
+        if need_space {
+            out.push(' ');
+        }
+        out.push_str(&text);
+        prev = Some(kind);
+    }
+    out
+}
+
+fn parse_contract_block(tokens: &[Token]) -> ContractDecl {
+    let mut decl = ContractDecl::default();
+    let mut sub = Parser::new(tokens.to_vec());
+    while !matches!(sub.peek().kind, TokenKind::Eof) {
+        let (kw, _) = match sub.expect_ident() {
+            Some(v) => v,
+            None => {
+                sub.bump();
+                continue;
+            }
+        };
+        match kw.as_str() {
+            "requires" => {
+                let text = read_paren_expr(&mut sub);
+                decl.requires.push(text);
+            }
+            "checks" => {
+                if let Some(b) = sub.collect_brace_block() {
+                    let mut csub = Parser::new(b);
+                    while !matches!(csub.peek().kind, TokenKind::Eof) {
+                        let text = read_expr_text(&mut csub);
+                        if !text.is_empty() {
+                            decl.checks.push(text);
+                        }
+                        if matches!(csub.peek().kind, TokenKind::Semi) {
+                            csub.bump();
+                        }
+                    }
+                }
+            }
+            "ensures" => {
+                let line = sub.peek().line;
+                let text = read_paren_expr(&mut sub);
+                let is_err_branch = text.contains("is_err()");
+                let preserves_before = contains_before_ref(&text);
+                decl.after_refs.extend(extract_after_refs(&text, line));
+                if is_err_branch && preserves_before {
+                    decl.err_ensures_preserves_before = true;
+                }
+                decl.ensures.push(EnsureDecl {
+                    text,
+                    line,
+                    is_err_branch,
+                    preserves_before,
+                });
+            }
+            _ => {
+                skip_value(&mut sub);
+            }
+        }
+    }
+    decl
+}
+
+/// 读取 `(...)` 内的表达式文本。
+fn read_paren_expr(sub: &mut Parser) -> String {
+    if !matches!(sub.peek().kind, TokenKind::LParen) {
+        return String::new();
+    }
+    sub.bump();
+    let mut depth = 1i32;
+    let mut toks: Vec<Token> = Vec::new();
+    while depth > 0 {
+        match &sub.peek().kind {
+            TokenKind::Eof => break,
+            TokenKind::LParen => {
+                depth += 1;
+                toks.push(sub.bump());
+            }
+            TokenKind::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    sub.bump();
+                    break;
+                }
+                toks.push(sub.bump());
+            }
+            _ => toks.push(sub.bump()),
+        }
+    }
+    tokens_to_text(&toks)
+}
+
+/// 文本中是否引用了 `*_before` 快照。
+fn contains_before_ref(text: &str) -> bool {
+    let bytes: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_ident_char(bytes[i]) && (i == 0 || !is_ident_char(bytes[i - 1])) {
+            let start = i;
+            while i < bytes.len() && is_ident_char(bytes[i]) {
+                i += 1;
+            }
+            let word: String = bytes[start..i].iter().collect();
+            if word.ends_with("_before") {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// 从文本中提取 `X_after` / `X_after.field` 引用。
+fn extract_after_refs(text: &str, line: usize) -> Vec<AfterRef> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if is_ident_char(chars[i]) && (i == 0 || !is_ident_char(chars[i - 1])) {
+            let start = i;
+            while i < chars.len() && is_ident_char(chars[i]) {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if let Some(base) = word.strip_suffix("_after") {
+                if base.is_empty() {
+                    continue;
+                }
+                // 可选的 `.field`
+                let mut field = None;
+                if i < chars.len() && chars[i] == '.' {
+                    let fs = i + 1;
+                    let mut j = fs;
+                    while j < chars.len() && is_ident_char(chars[j]) {
+                        j += 1;
+                    }
+                    if j > fs {
+                        field = Some(chars[fs..j].iter().collect::<String>());
+                        i = j;
+                    }
+                }
+                out.push(AfterRef {
+                    base: base.to_string(),
+                    field,
+                    line,
+                });
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn parse_effects_block(tokens: &[Token]) -> Vec<EffectDecl> {
+    let mut out = Vec::new();
+    let mut sub = Parser::new(tokens.to_vec());
+    while !matches!(sub.peek().kind, TokenKind::Eof) {
+        let (kind, line) = match sub.expect_ident() {
+            Some(v) => v,
+            None => {
+                sub.bump();
+                continue;
+            }
+        };
+        if matches!(sub.peek().kind, TokenKind::Colon) {
+            sub.bump();
+        }
+        // 形如 `read(db.Sku, by: x)` / `write(db.Sku, by: x, max_rows: 1, versioned)` /
+        // `emit(event.StockReserved(a, b), delivery: outbox)`
+        let mut target = String::new();
+        let mut max_rows = None;
+        let mut versioned = false;
+        if matches!(sub.peek().kind, TokenKind::LParen) {
+            let args = match sub.collect_paren_block() {
+                Some(a) => a,
+                None => {
+                    continue;
+                }
+            };
+            let parts = split_top_level_commas(&args);
+            if let Some(first) = parts.first() {
+                target = dotted_path_text(first);
+            }
+            for part in parts.iter().skip(1) {
+                let (key, value) = split_named_arg(part);
+                match key.as_str() {
+                    "max_rows" => max_rows = value.parse::<u32>().ok(),
+                    "versioned" => versioned = true,
+                    _ => {}
+                }
+            }
+            // `versioned` 也可能作为独立的裸标志出现在参数列表中。
+            if !versioned {
+                for part in parts.iter().skip(1) {
+                    if part.len() == 1 {
+                        if let TokenKind::Ident(ref s) = part[0].kind {
+                            if s == "versioned" {
+                                versioned = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(sub.peek().kind, TokenKind::Semi) {
+            sub.bump();
+        }
+        out.push(EffectDecl {
+            kind,
+            target,
+            max_rows,
+            versioned,
+            line,
+        });
+    }
+    out
+}
+
+/// 按顶层逗号切分 token 序列（括号与尖括号内的逗号不切）。
+fn split_top_level_commas(tokens: &[Token]) -> Vec<Vec<Token>> {
+    let mut out: Vec<Vec<Token>> = Vec::new();
+    let mut cur: Vec<Token> = Vec::new();
+    let mut depth = 0i32;
+    for t in tokens {
+        match &t.kind {
+            TokenKind::LParen | TokenKind::LBrack | TokenKind::Lt => {
+                depth += 1;
+                cur.push(t.clone());
+            }
+            TokenKind::RParen | TokenKind::RBrack | TokenKind::Gt => {
+                depth -= 1;
+                cur.push(t.clone());
+            }
+            TokenKind::Comma if depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(t.clone()),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// 把 `a.b.c` 形式的 token 序列转为文本。
+fn dotted_path_text(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for t in tokens {
+        match &t.kind {
+            TokenKind::Ident(s) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(s);
+            }
+            TokenKind::Dot => {}
+            _ => break,
+        }
+    }
+    out
+}
+
+/// 把 `key: value` 形式的 token 序列拆成 (key, value)。
+/// 没有冒号时 key 为空串。
+fn split_named_arg(tokens: &[Token]) -> (String, String) {
+    let mut depth = 0i32;
+    for (i, t) in tokens.iter().enumerate() {
+        match &t.kind {
+            TokenKind::LParen | TokenKind::LBrack | TokenKind::Lt => depth += 1,
+            TokenKind::RParen | TokenKind::RBrack | TokenKind::Gt => depth -= 1,
+            TokenKind::Colon if depth == 0 => {
+                let key = match tokens[0].kind {
+                    TokenKind::Ident(ref s) => s.clone(),
+                    _ => String::new(),
+                };
+                let value = tokens_to_text(&tokens[i + 1..]);
+                return (key, value);
+            }
+            _ => {}
+        }
+    }
+    (String::new(), tokens_to_text(tokens))
+}
+
+/// 扫描 `impl` 块，抽取写调用、outbox 调用、状态跃迁与事务块。
+fn scan_impl_block(tokens: &[Token], rule: &mut RuleDecl) {
+    let mut i = 0usize;
+    let n = tokens.len();
+    while i < n {
+        // `transaction { ... }`
+        if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "transaction")
+            && matches!(&tokens[i + 1].kind, TokenKind::LBrace)
+        {
+            let line = tokens[i].line;
+            let mut j = i + 1;
+            let mut depth = 0i32;
+            let mut body: Vec<Token> = Vec::new();
+            while j < n {
+                match &tokens[j].kind {
+                    TokenKind::LBrace => {
+                        depth += 1;
+                        if depth == 1 {
+                            j += 1;
+                            continue;
+                        }
+                        body.push(tokens[j].clone());
+                    }
+                    TokenKind::RBrace => {
+                        depth -= 1;
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                        body.push(tokens[j].clone());
+                    }
+                    TokenKind::Eof => break,
+                    _ => body.push(tokens[j].clone()),
+                }
+                j += 1;
+            }
+            let has_direct_return = body
+                .iter()
+                .any(|t| matches!(&t.kind, TokenKind::Ident(s) if s == "return"));
+            // `on_abort(...) { ... }`
+            let has_on_abort =
+                j < n && matches!(&tokens[j].kind, TokenKind::Ident(s) if s == "on_abort");
+            rule.transactions.push(TransactionBlock {
+                has_direct_return,
+                has_on_abort,
+                line,
+            });
+            // 事务块内部的写调用与 outbox 调用同样需要被检查。
+            scan_impl_block(&body, rule);
+            i = j;
+            continue;
+        }
+
+        // `db.<Entity>.<method>(args)`
+        if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "db")
+            && matches!(&tokens[i + 1].kind, TokenKind::Dot)
+        {
+            if let Some((entity, method, args, next)) = parse_db_call(&tokens[i..]) {
+                rule.db_writes.push(DbWriteCall {
+                    entity,
+                    method: method.clone(),
+                    args,
+                    is_write: is_write_method(&method),
+                    line: tokens[i].line,
+                });
+                i += next;
+                continue;
+            }
+        }
+
+        // `outbox.enqueue(event.<Name>(...))`
+        if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "outbox")
+            && matches!(&tokens[i + 1].kind, TokenKind::Dot)
+            && matches!(&tokens[i + 2].kind, TokenKind::Ident(ref s) if s == "enqueue")
+        {
+            if let Some((event_name, next)) = parse_outbox_call(&tokens[i..]) {
+                rule.outbox_calls.push(OutboxEnqueueCall {
+                    event_name,
+                    line: tokens[i].line,
+                });
+                i += next;
+                continue;
+            }
+        }
+
+        // `transition(<expr>, <Target>, ...)`
+        if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "transition")
+            && matches!(&tokens[i + 1].kind, TokenKind::LParen)
+        {
+            if let Some((target_state, has_guard, next)) = parse_transition_call(&tokens[i..]) {
+                rule.transitions.push(TransitionCall {
+                    target_state,
+                    has_concurrency_guard: has_guard,
+                    line: tokens[i].line,
+                });
+                i += next;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+}
+
+/// 方法名是否属于写操作。用于区分 `db.X.get(...)`（读）与 `db.X.set_*(...)`（写）。
+fn is_write_method(method: &str) -> bool {
+    method.starts_with("set_")
+        || method.starts_with("insert")
+        || method.starts_with("update")
+        || method.starts_with("delete")
+        || method.ends_with("_all")
+        || method.ends_with("_many")
+        || method == "upsert"
+        || method == "get_or_init"
+        || method == "increment"
+        || method == "decrement"
+}
+
+/// 解析 `db.<Entity>.<method>(k: v, ...)`，返回 (entity, method, args, 消费的 token 数)。
+/// `db` 调用的解析结果：实体名、方法名、具名参数、消耗的 token 数。
+type DbCallParse = (String, String, Vec<(String, String)>, usize);
+
+fn parse_db_call(tokens: &[Token]) -> Option<DbCallParse> {
+    // tokens[0] = `db`, [1] = `.`, [2] = entity, [3] = `.`, [4] = method, [5] = `(`
+    let entity = match &tokens.get(2)?.kind {
+        TokenKind::Ident(s) => s.clone(),
+        _ => return None,
+    };
+    if !matches!(&tokens.get(3)?.kind, TokenKind::Dot) {
+        return None;
+    }
+    let method = match &tokens.get(4)?.kind {
+        TokenKind::Ident(s) => s.clone(),
+        _ => return None,
+    };
+    if !matches!(&tokens.get(5)?.kind, TokenKind::LParen) {
+        return None;
+    }
+    let mut i = 6usize;
+    let mut depth = 1i32;
+    let mut args: Vec<(String, String)> = Vec::new();
+    let mut cur_key = String::new();
+    let mut cur_value = String::new();
+    let mut has_key = false;
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            TokenKind::Eof => break,
+            TokenKind::LParen => {
+                depth += 1;
+                cur_value.push('(');
+                i += 1;
+            }
+            TokenKind::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    if has_key {
+                        args.push((cur_key.clone(), cur_value.trim().to_string()));
+                    }
+                    i += 1;
+                    break;
+                }
+                cur_value.push(')');
+                i += 1;
+            }
+            TokenKind::Comma => {
+                if has_key {
+                    args.push((cur_key.clone(), cur_value.trim().to_string()));
+                }
+                cur_key.clear();
+                cur_value.clear();
+                has_key = false;
+                i += 1;
+            }
+            TokenKind::Colon => {
+                has_key = true;
+                i += 1;
+            }
+            TokenKind::Ident(s) => {
+                let s = s.clone();
+                if !has_key {
+                    cur_key = s;
+                } else {
+                    if !cur_value.is_empty() {
+                        cur_value.push(' ');
+                    }
+                    cur_value.push_str(&s);
+                }
+                i += 1;
+            }
+            TokenKind::NumberLit(s) => {
+                let s = s.clone();
+                if !cur_value.is_empty() {
+                    cur_value.push(' ');
+                }
+                cur_value.push_str(&s);
+                i += 1;
+            }
+            TokenKind::Dot => {
+                if !cur_value.is_empty() {
+                    cur_value.push('.');
+                } else if !has_key {
+                    cur_key.push('.');
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Some((entity, method, args, i))
+}
+
+/// 解析 `outbox.enqueue(event.<Name>(...))`，返回 (事件名, 消费的 token 数)。
+fn parse_outbox_call(tokens: &[Token]) -> Option<(String, usize)> {
+    // [0]=outbox [1]=. [2]=enqueue [3]=( [4]=event [5]=. [6]=Name
+    if !matches!(&tokens.get(3)?.kind, TokenKind::LParen) {
+        return None;
+    }
+    if !matches!(&tokens.get(4)?.kind, TokenKind::Ident(ref s) if s == "event") {
+        return None;
+    }
+    let name = match &tokens.get(6)?.kind {
+        TokenKind::Ident(s) => s.clone(),
+        _ => return None,
+    };
+    // 消费到配对的右括号
+    let mut i = 3usize;
+    let mut depth = 0i32;
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            TokenKind::LParen => {
+                depth += 1;
+                i += 1;
+            }
+            TokenKind::RParen => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            TokenKind::Eof => break,
+            _ => i += 1,
+        }
+    }
+    Some((name, i))
+}
+
+/// 解析 `transition(<expr>, <Target>[, guard...])`，返回 (目标状态, 是否有并发守卫, 消费的 token 数)。
+fn parse_transition_call(tokens: &[Token]) -> Option<(String, bool, usize)> {
+    // [0]=transition [1]=( [2]=expr [3]=, [4]=Target
+    let mut i = 2usize;
+    let mut depth = 1i32;
+    let mut arg_index = 0usize;
+    let mut target_state = String::new();
+    let mut has_guard = false;
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            TokenKind::Eof => break,
+            TokenKind::LParen => {
+                depth += 1;
+                i += 1;
+            }
+            TokenKind::RParen => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            TokenKind::Comma => {
+                if depth == 1 {
+                    arg_index += 1;
+                }
+                i += 1;
+            }
+            TokenKind::Ident(s) => {
+                let s = s.clone();
+                if depth == 1 && arg_index == 1 {
+                    target_state.push_str(&s);
+                } else if depth == 1 && arg_index >= 2 {
+                    // 守卫参数：`expected_version: x` 或 `when: cond`
+                    if s == "expected_version" || s == "when" {
+                        has_guard = true;
+                    }
+                }
+                i += 1;
+            }
+            TokenKind::Dot => {
+                if depth == 1 && arg_index == 1 {
+                    target_state.push('.');
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if target_state.is_empty() {
+        return None;
+    }
+    Some((target_state, has_guard, i))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Lexer;
+
+    fn parse(src: &str) -> ProgramAst {
+        Parser::new(Lexer::new(src).tokenize()).parse_program()
+    }
+
+    #[test]
+    fn parses_type_declarations() {
+        let ast = parse("type Quantity = Int(min: 1, max: 100);");
+        assert_eq!(ast.types.len(), 1);
+        assert_eq!(ast.types[0].name, "Quantity");
+        match &ast.types[0].kind {
+            TypeKind::Int { min, max } => {
+                assert_eq!(*min, Some(1));
+                assert_eq!(*max, Some(100));
+            }
+            other => panic!("期望 Int, 得到 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_id_and_alias_and_decimal_types() {
+        let ast = parse(
+            "type SkuId = Id<Sku>; type A = Quantity; type M = Decimal(cur: CNY, scale: 2, min: 0);",
+        );
+        assert_eq!(ast.types.len(), 3);
+        assert!(matches!(&ast.types[0].kind, TypeKind::Id { entity } if entity == "Sku"));
+        assert!(matches!(&ast.types[1].kind, TypeKind::Alias { target } if target == "Quantity"));
+        match &ast.types[2].kind {
+            TypeKind::Decimal {
+                currency,
+                scale,
+                min,
+                ..
+            } => {
+                assert_eq!(currency, "CNY");
+                assert_eq!(*scale, 2);
+                assert_eq!(*min, Some(0));
+            }
+            other => panic!("期望 Decimal, 得到 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_schema_block() {
+        let ast = parse("schema { Sku { id: SkuId; available_qty: StockQty; } }");
+        assert_eq!(ast.schemas.len(), 1);
+        assert_eq!(ast.schemas[0].entity, "Sku");
+        assert_eq!(ast.schemas[0].fields.len(), 2);
+        assert_eq!(ast.schemas[0].fields[1].name, "available_qty");
+        assert_eq!(ast.schemas[0].fields[1].ty, "StockQty");
+    }
+
+    #[test]
+    fn parses_state_with_variants_and_transitions() {
+        let ast = parse("state S { Pending; Reserved; transitions { Pending -> Reserved; } }");
+        assert_eq!(ast.states.len(), 1);
+        assert_eq!(
+            ast.states[0].variants,
+            vec!["Pending".to_string(), "Reserved".to_string()]
+        );
+        assert_eq!(ast.states[0].transitions.len(), 1);
+        assert_eq!(ast.states[0].transitions[0].from, "Pending");
+        assert_eq!(ast.states[0].transitions[0].to, "Reserved");
+    }
+
+    #[test]
+    fn unclosed_brace_does_not_panic() {
+        let _ = parse("state S { Pending; transitions { Pending -> Reserved;");
+    }
+
+    #[test]
+    fn unknown_top_level_construct_is_skipped() {
+        let ast = parse("weird stuff ; type Q = Int(min: 0);");
+        assert_eq!(ast.types.len(), 1);
+    }
+
+    #[test]
+    fn parses_full_rule_with_all_blocks() {
+        let src = r#"
+        rule ReserveStock(
+          sku_id: SkuId,
+          order_id: OrderId,
+          qty: Quantity
+        ): Result<ReservationStatus, ReserveError> {
+          intent { "锁定库存" }
+          idempotency {
+            key: (order_id, sku_id);
+            match_fields: [qty];
+            replay: return_previous_result;
+          }
+          context {
+            sku_before: Option<Sku> = db.Sku.get(sku_id);
+          }
+          contract {
+            requires(qty >= 1);
+            checks { sku_before.is_some(); }
+            ensures(result.is_ok() implies sku_after.available_qty == sku_before.available_qty - qty);
+          }
+          effects {
+            read(db.Sku, by: sku_id);
+            write(db.Sku, by: sku_id, max_rows: 1, versioned);
+            emit(event.StockReserved(order_id, sku_id, qty), delivery: outbox);
+          }
+          impl @ai {
+            let sku = sku_before.unwrap();
+            transaction {
+              db.Sku.set_available(id: sku_id, available_qty: next_qty, expected_version: sku.version)
+                or raise ReserveError.Conflict;
+              outbox.enqueue(event.StockReserved(order_id, sku_id, qty)) or raise ReserveError.OutboxFailed;
+            } on_abort(err) {
+              return Err(err);
+            }
+            transition(res.status, ReservationStatus.Reserved, expected_version: res.version);
+          }
+        }
+        "#;
+        let ast = parse(src);
+        assert_eq!(ast.rules.len(), 1);
+        let r = &ast.rules[0];
+        assert_eq!(r.name, "ReserveStock");
+        assert_eq!(r.params.len(), 3);
+        assert_eq!(r.params[2].name, "qty");
+        assert_eq!(r.params[2].ty, "Quantity");
+        assert_eq!(
+            r.return_type.as_deref(),
+            Some("Result<ReservationStatus, ReserveError>")
+        );
+        assert!(r.intent.is_some());
+        let idem = r.idempotency.as_ref().expect("idempotency");
+        assert!(idem.has_key);
+        assert_eq!(
+            idem.key_fields,
+            vec!["order_id".to_string(), "sku_id".to_string()]
+        );
+        assert!(idem.has_replay_previous);
+        assert_eq!(r.context_bindings.len(), 1);
+        assert_eq!(r.context_bindings[0].name, "sku_before");
+        assert_eq!(r.context_bindings[0].entity.as_deref(), Some("Sku"));
+        let c = r.contract.as_ref().expect("contract");
+        assert_eq!(c.requires.len(), 1);
+        assert_eq!(c.checks.len(), 1);
+        assert_eq!(c.ensures.len(), 1);
+        assert_eq!(c.after_refs.len(), 1);
+        assert_eq!(c.after_refs[0].base, "sku");
+        assert_eq!(c.after_refs[0].field.as_deref(), Some("available_qty"));
+        assert_eq!(r.effects.len(), 3);
+        assert_eq!(r.effects[0].kind, "read");
+        assert_eq!(r.effects[1].kind, "write");
+        assert_eq!(r.effects[1].target, "db.Sku");
+        assert_eq!(r.effects[1].max_rows, Some(1));
+        assert!(r.effects[1].versioned);
+        assert_eq!(r.effects[2].kind, "emit");
+        assert_eq!(r.db_writes.len(), 1);
+        assert_eq!(r.db_writes[0].entity, "Sku");
+        assert_eq!(r.db_writes[0].method, "set_available");
+        assert!(r.db_writes[0]
+            .args
+            .iter()
+            .any(|(n, v)| n == "available_qty" && v == "next_qty"));
+        assert_eq!(r.outbox_calls.len(), 1);
+        assert_eq!(r.outbox_calls[0].event_name, "StockReserved");
+        assert_eq!(r.transactions.len(), 1);
+        assert!(r.transactions[0].has_on_abort);
+        assert!(!r.transactions[0].has_direct_return);
+        assert_eq!(r.transitions.len(), 1);
+        assert_eq!(r.transitions[0].target_state, "ReservationStatus.Reserved");
+        assert!(r.transitions[0].has_concurrency_guard);
+    }
+
+    #[test]
+    fn transaction_direct_return_is_detected_but_on_abort_return_is_not() {
+        let src = r#"
+        rule Bad() {
+          impl @ai {
+            transaction {
+              db.Sku.set_available(id: sku_id) or raise ReserveError.Conflict;
+              return Err(ReserveError.X);
+            } on_abort(err) { return Err(err); }
+          }
+        }
+        "#;
+        let ast = parse(src);
+        let tx = &ast.rules[0].transactions[0];
+        assert!(tx.has_direct_return);
+        assert!(tx.has_on_abort);
+    }
+
+    #[test]
+    fn rule_without_impl_block_parses() {
+        let ast = parse("rule A() { effects { write(db.Sku, by: sku_id); } }");
+        assert_eq!(ast.rules.len(), 1);
+        assert_eq!(ast.rules[0].effects.len(), 1);
+    }
+}
