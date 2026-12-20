@@ -84,6 +84,11 @@ mod tests {
           }
         }
         "#;
-        assert!(check_source(src).is_empty(), "得到 {:?}", check_source(src));
+        // 只断言没有 Error 级诊断：W103（缺 ensures）对本例同样成立。
+        let errors: Vec<_> = check_source(src)
+            .into_iter()
+            .filter(|d| d.severity == crate::diagnostic::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "得到 {:?}", errors);
     }
 }

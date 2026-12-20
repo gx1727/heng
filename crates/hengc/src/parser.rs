@@ -866,7 +866,11 @@ fn tokens_to_text(toks: &[Token]) -> String {
             Some(TokenKind::Lt) => false,
             Some(_) => !matches!(
                 kind,
-                TokenKind::Dot | TokenKind::RParen | TokenKind::Comma | TokenKind::Semi
+                TokenKind::Dot
+                    | TokenKind::LParen
+                    | TokenKind::RParen
+                    | TokenKind::Comma
+                    | TokenKind::Semi
             ),
         };
         if need_space {

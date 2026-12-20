@@ -105,7 +105,13 @@ mod tests {
           impl @ai { db.Sku.set_available(id: sku_id, available_qty: q); }
         }
         "#;
-        assert!(check_source(src).is_empty());
+        // 只断言没有 Error 级诊断：W103（缺 ensures）是 Task 8 引入的警告，
+        // 它对本例同样成立（声明了 write 却没写契约）。
+        let errors: Vec<_> = check_source(src)
+            .into_iter()
+            .filter(|d| d.severity == crate::diagnostic::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "得到 {:?}", errors);
     }
 
     #[test]
@@ -143,6 +149,10 @@ mod tests {
           impl @ai { db.Sku.get(sku_id); }
         }
         "#;
-        assert!(check_source(src).is_empty());
+        let errors: Vec<_> = check_source(src)
+            .into_iter()
+            .filter(|d| d.severity == crate::diagnostic::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "得到 {:?}", errors);
     }
 }
