@@ -1,0 +1,169 @@
+### 1. 语言定位与设计原则
+
+**Heng（衡）** 是一门面向**人 + AI 协同开发**的**强类型业务规则语言**，主攻状态流转、业务边界校验、账务/库存等高可靠性业务逻辑。语法采用清爽显式的 `() {}` 块结构与分号结尾，避免缩进敏感带来的编辑和生成歧义。
+
+核心设计原则：
+
+- **规则决定能做什么，实现决定怎么做到：** AI 可以生成和迭代 `impl` 实现块，但不能擅自放宽 `contract` 或突破 `effects` 声明边界。
+    
+- **显式优于隐式：** 类型、状态跃迁、上下文来源、副作用与事务回滚均需显式声明，减少 AI 猜心思和绕过护栏的空间。
+    
+- **契约与验证分层兜底：** 类型系统、静态检查、契约/边界测试、事务与数据库约束协同工作，拒绝“契约只是注释或装饰”。
+    
+
+### 2. 核心概念与构造单元
+
+|**构造 / 概念**|**职责定位**|**核心特征**|
+|---|---|---|
+|`**type**`|领域强类型与精炼约束|区分不同业务 ID（如 `Id<Order>`、`Id<User>`）、带币种/精度/范围的数值类型（如 `Money<CNY>`、`StockQty`），杜绝同类误传与非法值|
+|`**state**`|状态机与合法跃迁定义|枚举合法状态并声明允许跃迁；默认拒绝未声明跃迁，支持 `deny` 优先于 `allow`|
+|`**function**`|纯计算或无状态辅助计算|聚焦输入到输出的确定性计算，不承载业务状态跃迁与外部副作用|
+|`**rule**`|业务状态变更与规则单元|串联 `intent`、`idempotency`、`context`、`contract`、`effects` 与 `impl`，是业务级核心单元|
+|`**transaction**`|原子执行与回滚块|将多步状态变更、条件写库与 Outbox 事件入队纳入同一原子边界，失败走 `raise` + `on_abort` 回滚|
+
+### 3. `() {}` 语法结构与关键规则
+
+#### 3.1 完整语法示例（库存预占 `ReserveStock`）
+
+```
+type SkuId    = Id<Sku>;
+type OrderId  = Id<Order>;
+type Quantity = Int(min: 1);
+type StockQty = Int(min: 0);
+
+state ReservationStatus {
+  Pending;
+  Reserved;
+  Released;
+  Consumed;
+
+  transitions {
+    Pending  -> Reserved;
+    Pending  -> Released;
+    Reserved -> Consumed;
+    Reserved -> Released;
+  }
+}
+
+rule ReserveStock(
+  sku_id: SkuId,
+  order_id: OrderId,
+  qty: Quantity
+): Result<ReservationStatus, ReserveError> {
+  intent {
+    "按订单与商品幂等锁定库存；在单一事务内完成扣库、预占状态跃迁与 outbox 事件入队。"
+  }
+
+  idempotency {
+    key: (order_id, sku_id);
+    match_fields: [qty];
+    on_mismatch: Err(ReserveError.IdempotencyConflict);
+    replay: return_previous_result;
+  }
+
+  context {
+    sku_before: Option<Sku> = db.Sku.get(sku_id);
+    res_before: Option<StockReservation> = db.StockReservation.get(order_id, sku_id);
+  }
+
+  contract {
+    requires(qty >= 1);
+
+    checks {
+      sku_before.is_some();
+      sku_before.unwrap().available_qty >= qty;
+      res_before.is_none() || res_before.unwrap().status == ReservationStatus.Pending;
+    }
+
+    ensures(result.is_ok() implies
+      sku_after.available_qty == sku_before.unwrap().available_qty - qty);
+    ensures(result.is_ok() implies
+      res_after.status == ReservationStatus.Reserved);
+
+    ensures(result.is_err() implies
+      sku_after.available_qty == sku_before.unwrap().available_qty);
+    ensures(result.is_err() implies
+      res_after.status == res_before.map(|r| r.status));
+  }
+
+  effects {
+    read(db.Sku, by: sku_id);
+    read(db.StockReservation, by: (order_id, sku_id));
+    write(db.Sku, by: sku_id, max_rows: 1, versioned);
+    write(db.StockReservation, by: (order_id, sku_id), max_rows: 1, versioned);
+    emit(event.StockReserved(order_id, sku_id, qty), delivery: outbox);
+  }
+
+  impl @ai {
+    let sku = match (sku_before) {
+      Some(s) => s,
+      None    => return Err(ReserveError.SkuNotFound),
+    };
+
+    if (sku.available_qty < qty) {
+      return Err(ReserveError.InsufficientStock);
+    }
+
+    let next_qty: StockQty = sku.available_qty.checked_sub(qty) or {
+      return Err(ReserveError.InsufficientStock);
+    };
+
+    transaction {
+      let res = match (res_before) {
+        Some(r) => {
+          if (r.status != ReservationStatus.Pending) {
+            raise ReserveError.InvalidState;
+          }
+          r
+        },
+        None => db.StockReservation.insert(
+          order_id: order_id,
+          sku_id: sku_id,
+          qty: qty,
+          status: ReservationStatus.Pending
+        ) or raise ReserveError.Conflict,
+      };
+
+      db.Sku.set_available(
+        id: sku_id,
+        available_qty: next_qty,
+        expected_version: sku.version
+      ) or raise ReserveError.Conflict;
+
+      transition(
+        res.status,
+        ReservationStatus.Reserved,
+        expected_version: res.version
+      ) or raise ReserveError.Conflict;
+
+      outbox.enqueue(event.StockReserved(order_id, sku_id, qty))
+        or raise ReserveError.OutboxFailed;
+    } on_abort(err) {
+      return Err(err);
+    }
+
+    return Ok(ReservationStatus.Reserved);
+  }
+}
+```
+
+#### 3.2 关键语义约定
+
+- `**context**` **只读与显式快照：** 上下文读取默认只读，不产生写副作用；使用 `Option<T>` 表达可能不存在的实体，并用 `*_before` 快照避免 `old()` 语义歧义。
+    
+- **契约三段式（**`**requires**` **/** `**checks**` **/** `**ensures**`**）：** `requires` 表达调用前提，`checks` 表达业务状态/库存条件，`ensures` 明确成功与失败两种结果下状态与数据必须守住的不变量。
+    
+- **受控跃迁与并发守卫：** 状态变更必须经由 `transition(..., expected_version: ...)`，禁止直接给状态字段赋值导致绕过状态机或发生并发覆盖。
+    
+- **事务与 Outbox 一致性：** `transaction { ... }` 内失败使用 `raise` 触发回滚并由 `on_abort` 统一返回错误，禁止直接 `return` 导致“改一半却返回错误”的不一致。
+    
+
+### 4. 校验规则与诊断体系（v0.1）
+
+|**诊断编号**|**级别**|**触发条件**|**纠正方向**|
+|---|---|---|---|
+|`**E101_INVALID_TRANSITION**`|`ERROR`|`transition` 的目标状态不在 `state.transitions` 合法跃迁集合内|修正目标状态或补充合法状态跃迁定义|
+|`**W102_MISSING_CONCURRENCY_GUARD**`|`WARN`|`transition` 缺少 `expected_version` 或 `when` 并发守卫|补充版本/条件校验以防并发覆盖|
+|`**E201_UNDECLARED_EFFECT**`|`ERROR`|`impl` / `transaction` 调用了 `effects` 白名单外的写操作或 Outbox 事件|在 `effects` 中显式声明对应读/写/事件能力|
+|`**E202_EFFECT_SCOPE_EXCEEDED**`|`ERROR`|出现 `all` / `many` 等可能超出单行写范围的操作|收敛为精确主键与单行/受控范围操作|
+|`**E301_UNSAFE_TRANSACTION_EXIT**`|`ERROR`|`transaction` 块内直接 `return`，或缺少 `on_abort` 回滚出口|改用 `raise` 触发事务回滚并补齐 `on_abort`|
