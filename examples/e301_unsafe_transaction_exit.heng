@@ -1,0 +1,14 @@
+rule UnsafeExit() {
+  effects {
+    write(db.Sku, by: sku_id, max_rows: 1);
+  }
+  impl @ai {
+    transaction {
+      db.Sku.set_available(id: sku_id, available_qty: next_qty)
+        or raise ReserveError.Conflict;
+      return Err(ReserveError.Conflict);
+    } on_abort(err) {
+      return Err(err);
+    }
+  }
+}

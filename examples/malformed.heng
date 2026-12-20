@@ -1,0 +1,8 @@
+rule Broken( {
+  context {
+    sku_before = db.Sku.get(sku_id
+  effects {
+    write(db.Sku by sku_id
+  impl @ai {
+    transaction {
+      db.Sku.set_available(id: sku_id

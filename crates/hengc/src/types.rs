@@ -27,10 +27,12 @@ pub const BUILTIN_TYPES: &[&str] = &[
     "Id",
 ];
 
-/// 类型表：由 `type` 声明与 `schema` 实体构成。
+/// 类型表：由 `type` 声明、`schema` 实体与 `state` 声明构成。
 pub struct TypeTable {
     pub types: HashMap<String, TypeKind>,
     pub schemas: HashMap<String, crate::ast::SchemaDecl>,
+    /// `state` 声明的名字（状态是合法的字段类型）。
+    pub states: Vec<String>,
 }
 
 pub fn build_type_table(ast: &ProgramAst) -> TypeTable {
@@ -42,7 +44,12 @@ pub fn build_type_table(ast: &ProgramAst) -> TypeTable {
     for s in &ast.schemas {
         schemas.insert(s.entity.clone(), s.clone());
     }
-    TypeTable { types, schemas }
+    let states = ast.states.iter().map(|s| s.name.clone()).collect();
+    TypeTable {
+        types,
+        schemas,
+        states,
+    }
 }
 
 impl TypeTable {
@@ -51,6 +58,7 @@ impl TypeTable {
         BUILTIN_TYPES.contains(&name)
             || self.types.contains_key(name)
             || self.schemas.contains_key(name)
+            || self.states.iter().any(|s| s == name)
     }
 
     /// 解析类型名中的泛型实参（`Option<Sku>` → `["Sku"]`）。

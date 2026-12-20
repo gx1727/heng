@@ -1,0 +1,21 @@
+state ReservationStatus {
+  Pending;
+  Reserved;
+
+  transitions {
+    Pending -> Reserved;
+  }
+}
+
+rule BadTransition() {
+  effects { write(db.StockReservation, by: order_id); }
+  impl @ai {
+    transaction {
+      db.StockReservation.insert(order_id: order_id)
+        or raise ReserveError.Conflict;
+    } on_abort(err) {
+      return Err(err);
+    }
+    transition(res.status, Consumed, expected_version: res.version);
+  }
+}

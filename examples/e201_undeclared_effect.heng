@@ -1,0 +1,8 @@
+rule UndeclaredWrite() {
+  effects {
+    read(db.Sku, by: sku_id);
+  }
+  impl @ai {
+    db.Sku.set_available(id: sku_id, available_qty: next_qty);
+  }
+}

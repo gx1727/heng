@@ -1,0 +1,101 @@
+type SkuId = Id<Sku>;
+type OrderId = Id<Order>;
+type Quantity = Int(min: 1);
+type StockQty = Int(min: 0);
+
+schema {
+  Sku {
+    id: SkuId;
+    available_qty: StockQty;
+    version: Int;
+  }
+  Order {
+    id: OrderId;
+    version: Int;
+  }
+  StockReservation {
+    order_id: OrderId;
+    sku_id: SkuId;
+    qty: Quantity;
+    status: ReservationStatus;
+    version: Int;
+  }
+}
+
+state ReservationStatus {
+  Pending;
+  Reserved;
+  Released;
+  Consumed;
+
+  transitions {
+    Pending -> Reserved;
+    Pending -> Released;
+    Reserved -> Consumed;
+    Reserved -> Released;
+  }
+}
+
+rule ReserveStock(
+  sku_id: SkuId,
+  order_id: OrderId,
+  qty: Quantity
+): Result<ReservationStatus, ReserveError> {
+  intent {
+    "按订单与商品幂等锁定库存；在单一事务内完成扣库、预占状态跃迁与 outbox 事件入队。"
+  }
+
+  idempotency {
+    key: (order_id, sku_id);
+    match_fields: [qty];
+    replay: return_previous_result;
+  }
+
+  context {
+    sku_before: Option<Sku> = db.Sku.get(sku_id);
+    res_before: Option<StockReservation> = db.StockReservation.get(order_id, sku_id);
+  }
+
+  contract {
+    requires(qty >= 1);
+
+    checks {
+      sku_before.is_some();
+    }
+
+    ensures(result.is_ok() implies
+      sku_after.available_qty == sku_before.available_qty - qty);
+    ensures(result.is_err() implies
+      sku_before.available_qty == sku_before.available_qty);
+  }
+
+  effects {
+    read(db.Sku, by: sku_id);
+    read(db.StockReservation, by: (order_id, sku_id));
+    write(db.Sku, by: sku_id, max_rows: 1, versioned);
+    write(db.StockReservation, by: (order_id, sku_id), max_rows: 1, versioned);
+    emit(event.StockReserved(order_id, sku_id, qty), delivery: outbox);
+  }
+
+  impl @ai {
+    let sku = match (sku_before) {
+      Some(s) => s,
+      None => return Err(ReserveError.SkuNotFound),
+    };
+
+    let next_qty: StockQty = sku.available_qty.checked_sub(qty) or {
+      return Err(ReserveError.InsufficientStock);
+    };
+
+    transaction {
+      db.Sku.set_available(id: sku_id, available_qty: next_qty, expected_version: sku.version)
+        or raise ReserveError.Conflict;
+      outbox.enqueue(event.StockReserved(order_id, sku_id, qty))
+        or raise ReserveError.OutboxFailed;
+    } on_abort(err) {
+      return Err(err);
+    }
+
+    return Ok(ReservationStatus.Reserved);
+  }
+}

@@ -1,0 +1,11 @@
+rule MissingAfterContract() {
+  contract {
+    ensures(result.is_ok() implies wallet_after.balance == 100);
+  }
+  effects {
+    write(db.Account, by: account_id);
+  }
+  impl @ai {
+    db.Account.set_balance(id: account_id, balance: next_balance);
+  }
+}
