@@ -108,11 +108,64 @@ pub struct ContextBinding {
 
 #[derive(Debug, Clone, Default)]
 pub struct ContractDecl {
-    pub requires: Vec<String>,
+    pub requires: Vec<RequireDecl>,
     pub checks: Vec<String>,
     pub ensures: Vec<EnsureDecl>,
     pub after_refs: Vec<AfterRef>,
     pub err_ensures_preserves_before: bool,
+}
+
+/// 一条 `requires` 前提。
+#[derive(Debug, Clone)]
+pub struct RequireDecl {
+    /// 原始文本。
+    pub text: String,
+    pub line: usize,
+    /// 若该前提是 `a OP b` 形式的简单比较，则为 `Some`；否则为 `None`（静态不可判定）。
+    pub comparison: Option<Comparison>,
+}
+
+/// 简单比较式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
+    pub lhs: Operand,
+    pub op: CmpOp,
+    pub rhs: Operand,
+}
+
+/// 比较操作数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Operand {
+    /// 变量名或字段路径（如 `qty`、`sku_before.available_qty`）。
+    Ident(String),
+    /// 整数字面量。
+    Literal(i64),
+    /// 其他无法静态分析的表达式。
+    Unsupported,
+}
+
+/// 比较运算符。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Ge,
+    Le,
+    Gt,
+    Lt,
+    Eq,
+    Ne,
+}
+
+impl CmpOp {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CmpOp::Ge => ">=",
+            CmpOp::Le => "<=",
+            CmpOp::Gt => ">",
+            CmpOp::Lt => "<",
+            CmpOp::Eq => "==",
+            CmpOp::Ne => "!=",
+        }
+    }
 }
 
 /// 一条 `ensures` 约束。

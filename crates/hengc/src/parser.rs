@@ -896,8 +896,13 @@ fn parse_contract_block(tokens: &[Token]) -> ContractDecl {
         };
         match kw.as_str() {
             "requires" => {
+                let line = sub.peek().line;
                 let text = read_paren_expr(&mut sub);
-                decl.requires.push(text);
+                decl.requires.push(RequireDecl {
+                    comparison: parse_comparison(&text),
+                    text,
+                    line,
+                });
             }
             "checks" => {
                 if let Some(b) = sub.collect_brace_block() {
@@ -964,6 +969,50 @@ fn read_paren_expr(sub: &mut Parser) -> String {
         }
     }
     tokens_to_text(&toks)
+}
+
+/// 把 `a OP b` 形式的文本解析为结构化比较式；不是简单比较时返回 `None`。
+fn parse_comparison(text: &str) -> Option<Comparison> {
+    // 按运算符切分。注意顺序：`>=`/`<=` 必须先于 `>`/`<`。
+    const OPS: &[(&str, CmpOp)] = &[
+        (">=", CmpOp::Ge),
+        ("<=", CmpOp::Le),
+        ("==", CmpOp::Eq),
+        ("!=", CmpOp::Ne),
+        (">", CmpOp::Gt),
+        ("<", CmpOp::Lt),
+    ];
+    for (sym, op) in OPS {
+        if let Some(idx) = text.find(sym) {
+            let lhs = parse_operand(&text[..idx]);
+            let rhs = parse_operand(&text[idx + sym.len()..]);
+            if matches!(lhs, Operand::Unsupported) || matches!(rhs, Operand::Unsupported) {
+                return None;
+            }
+            return Some(Comparison { lhs, op: *op, rhs });
+        }
+    }
+    None
+}
+
+/// 把一段文本解析为操作数。
+fn parse_operand(text: &str) -> Operand {
+    let t = text.trim();
+    if t.is_empty() {
+        return Operand::Unsupported;
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return Operand::Literal(n);
+    }
+    // 只允许标识符与点号连接的字段路径。
+    let ok = t
+        .split('.')
+        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    if ok {
+        Operand::Ident(t.to_string())
+    } else {
+        Operand::Unsupported
+    }
 }
 
 /// 文本中是否引用了 `*_before` 快照。
@@ -1822,5 +1871,66 @@ mod regression_tests {
         assert_eq!(txs.len(), 2);
         assert!(!txs[0].has_direct_return, "外层事务不应被内层污染");
         assert!(txs[0].has_on_abort);
+    }
+}
+
+#[cfg(test)]
+mod requires_tests {
+    use super::*;
+    use crate::lexer::Lexer;
+
+    fn parse(src: &str) -> ProgramAst {
+        Parser::new(Lexer::new(src).tokenize()).parse_program()
+    }
+
+    #[test]
+    fn parses_requires_into_structured_comparison() {
+        let src = r#"
+        rule A(qty: Quantity) {
+          contract { requires(qty >= 1); }
+          impl @ai {}
+        }
+        "#;
+        let ast = parse(src);
+        let c = ast.rules[0].contract.as_ref().unwrap();
+        assert_eq!(c.requires.len(), 1);
+        let r = &c.requires[0];
+        assert_eq!(r.text, "qty >= 1");
+        let cmp = r.comparison.as_ref().expect("应解析为比较式");
+        assert_eq!(cmp.lhs, Operand::Ident("qty".to_string()));
+        assert_eq!(cmp.op, CmpOp::Ge);
+        assert_eq!(cmp.rhs, Operand::Literal(1));
+    }
+
+    #[test]
+    fn parses_requires_with_field_path_as_ident_operand() {
+        let src = r#"
+        rule A() {
+          contract { requires(sku_before.available_qty >= 10); }
+          impl @ai {}
+        }
+        "#;
+        let ast = parse(src);
+        let c = ast.rules[0].contract.as_ref().unwrap();
+        let cmp = c.requires[0].comparison.as_ref().expect("应解析为比较式");
+        assert_eq!(
+            cmp.lhs,
+            Operand::Ident("sku_before.available_qty".to_string())
+        );
+        assert_eq!(cmp.rhs, Operand::Literal(10));
+    }
+
+    #[test]
+    fn parses_non_comparison_requires_as_unsupported() {
+        let src = r#"
+        rule A() {
+          contract { requires(is_valid(qty)); }
+          impl @ai {}
+        }
+        "#;
+        let ast = parse(src);
+        let c = ast.rules[0].contract.as_ref().unwrap();
+        assert!(c.requires[0].comparison.is_none());
+        assert_eq!(c.requires[0].text, "is_valid(qty)");
     }
 }
