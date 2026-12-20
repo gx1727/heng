@@ -997,7 +997,8 @@ fn parse_comparison(text: &str) -> Option<Comparison> {
 
 /// 把一段文本解析为操作数。
 fn parse_operand(text: &str) -> Operand {
-    let t = text.trim();
+    // 去掉空白：词法把 `-1` 切成 `-` 与 `1` 两个 token，重建文本时会出现 `- 1`。
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     if t.is_empty() {
         return Operand::Unsupported;
     }
@@ -1009,7 +1010,7 @@ fn parse_operand(text: &str) -> Operand {
         .split('.')
         .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'));
     if ok {
-        Operand::Ident(t.to_string())
+        Operand::Ident(t)
     } else {
         Operand::Unsupported
     }

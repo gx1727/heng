@@ -3,6 +3,7 @@
 pub mod contract;
 pub mod effects;
 pub mod idempotency;
+pub mod requires;
 pub mod state;
 pub mod transaction;
 
@@ -20,8 +21,15 @@ pub fn check_ast(ast: &ProgramAst) -> Vec<Diagnostic> {
     transaction::check_transactions(ast, &mut diags);
     contract::check_contract(ast, &mut diags);
     idempotency::check_idempotency(ast, &mut diags);
+    requires::check_requires(ast, &mut diags);
     diags.sort_by(|a, b| a.line.cmp(&b.line).then(a.code.cmp(b.code)));
     diags
+}
+
+#[cfg(test)]
+pub(crate) fn parse_for_test(src: &str) -> crate::ast::ProgramAst {
+    let tokens = crate::lexer::Lexer::new(src).tokenize();
+    crate::parser::Parser::new(tokens).parse_program()
 }
 
 /// 对源文本执行词法、语法与静态检查。

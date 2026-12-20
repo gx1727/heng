@@ -1,6 +1,6 @@
 type SkuId = Id<Sku>;
 type OrderId = Id<Order>;
-type Quantity = Int(min: 1);
+type Quantity = Int(min: 0);
 type StockQty = Int(min: 0);
 
 schema {
