@@ -64,7 +64,6 @@ pub fn check_effects(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::checks::check_source;
     use crate::diagnostic::codes;
 
