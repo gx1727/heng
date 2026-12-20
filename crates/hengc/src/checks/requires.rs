@@ -276,6 +276,6 @@ mod tests {
         "#;
         let ast = crate::checks::parse_for_test(src);
         let runtime = super::collect_runtime_requires(&ast);
-        assert!(runtime.get("A").is_none());
+        assert!(!runtime.contains_key("A"));
     }
 }
