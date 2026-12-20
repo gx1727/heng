@@ -857,6 +857,7 @@ fn tokens_to_text(toks: &[Token]) -> String {
             TokenKind::Semi => ";".to_string(),
             TokenKind::Equals => "=".to_string(),
             TokenKind::At => "@".to_string(),
+            TokenKind::Bar => "|".to_string(),
             TokenKind::Eof => continue,
         };
         let need_space = match prev {
@@ -1200,9 +1201,7 @@ fn scan_impl_block(tokens: &[Token], rule: &mut RuleDecl) {
                 }
                 j += 1;
             }
-            let has_direct_return = body
-                .iter()
-                .any(|t| matches!(&t.kind, TokenKind::Ident(s) if s == "return"));
+            let has_direct_return = contains_direct_return(&body);
             // `on_abort(...) { ... }`
             let has_on_abort =
                 j < n && matches!(&tokens[j].kind, TokenKind::Ident(s) if s == "on_abort");
@@ -1266,6 +1265,114 @@ fn scan_impl_block(tokens: &[Token], rule: &mut RuleDecl) {
 
         i += 1;
     }
+}
+
+/// 判断一个区块内是否存在**直接**的 `return`。
+///
+/// 需要排除两类不属于当前事务块的 `return`：
+/// - 闭包体（`|x| { return x; }`）中的 `return` 属于闭包，不属于事务；
+/// - 嵌套 `transaction` 块（含其 `on_abort` 处理器）中的 `return` 属于内层事务。
+fn contains_direct_return(tokens: &[Token]) -> bool {
+    let n = tokens.len();
+    let mut i = 0usize;
+    while i < n {
+        match &tokens[i].kind {
+            TokenKind::Ident(s) if s == "return" => return true,
+            TokenKind::Ident(s) if s == "transaction" => {
+                // 跳过整个嵌套事务块及其 on_abort 处理器。
+                i = skip_nested_transaction(tokens, i);
+                continue;
+            }
+            TokenKind::Bar => {
+                // 闭包：`|params| { ... }`——跳过闭包体。
+                let mut j = i + 1;
+                while j < n && !matches!(tokens[j].kind, TokenKind::Bar) {
+                    j += 1;
+                }
+                if j < n {
+                    j += 1;
+                    if j < n && matches!(tokens[j].kind, TokenKind::LBrace) {
+                        i = skip_brace_block(tokens, j);
+                        continue;
+                    }
+                    i = j;
+                    continue;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// 从 `transaction` 关键字处开始，跳过整个嵌套事务块及其 `on_abort` 处理器，
+/// 返回跳过后的 token 下标。
+fn skip_nested_transaction(tokens: &[Token], start: usize) -> usize {
+    let n = tokens.len();
+    let mut i = start + 1;
+    if i < n && matches!(tokens[i].kind, TokenKind::LBrace) {
+        i = skip_brace_block(tokens, i);
+    }
+    // `on_abort(...) { ... }`
+    if i < n && matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "on_abort") {
+        i += 1;
+        if i < n && matches!(tokens[i].kind, TokenKind::LParen) {
+            i = skip_paren_block(tokens, i);
+        }
+        if i < n && matches!(tokens[i].kind, TokenKind::LBrace) {
+            i = skip_brace_block(tokens, i);
+        }
+    }
+    i
+}
+
+/// 跳过 `{ ... }` 块（含这对大括号），返回块后第一个 token 的下标。
+fn skip_brace_block(tokens: &[Token], start: usize) -> usize {
+    let n = tokens.len();
+    let mut i = start;
+    let mut depth = 0i32;
+    while i < n {
+        match &tokens[i].kind {
+            TokenKind::LBrace => depth += 1,
+            TokenKind::RBrace => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+                continue;
+            }
+            TokenKind::Eof => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// 跳过 `( ... )` 块（含这对括号），返回块后第一个 token 的下标。
+fn skip_paren_block(tokens: &[Token], start: usize) -> usize {
+    let n = tokens.len();
+    let mut i = start;
+    let mut depth = 0i32;
+    while i < n {
+        match &tokens[i].kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+                continue;
+            }
+            TokenKind::Eof => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
 }
 
 /// 方法名是否属于写操作。用于区分 `db.X.get(...)`（读）与 `db.X.set_*(...)`（写）。
@@ -1664,5 +1771,55 @@ mod tests {
         let ast = parse("rule A() { effects { write(db.Sku, by: sku_id); } }");
         assert_eq!(ast.rules.len(), 1);
         assert_eq!(ast.rules[0].effects.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::lexer::Lexer;
+
+    fn parse(src: &str) -> ProgramAst {
+        Parser::new(Lexer::new(src).tokenize()).parse_program()
+    }
+
+    #[test]
+    fn closure_return_is_not_a_transaction_return() {
+        let src = r#"
+        rule A() {
+          impl @ai {
+            transaction {
+              let f = |x| { return x; };
+              db.Sku.set_x(id: sku_id);
+            } on_abort(err) { return Err(err); }
+          }
+        }
+        "#;
+        let ast = parse(src);
+        assert_eq!(ast.rules[0].transactions.len(), 1);
+        assert!(
+            !ast.rules[0].transactions[0].has_direct_return,
+            "闭包内的 return 不应算作事务的直接 return"
+        );
+    }
+
+    #[test]
+    fn nested_transaction_return_does_not_taint_outer_transaction() {
+        let src = r#"
+        rule A() {
+          impl @ai {
+            transaction {
+              transaction {
+                db.Sku.set_x(id: sku_id);
+              } on_abort(e) { return Err(e); }
+            } on_abort(e) { return Err(e); }
+          }
+        }
+        "#;
+        let ast = parse(src);
+        let txs = &ast.rules[0].transactions;
+        assert_eq!(txs.len(), 2);
+        assert!(!txs[0].has_direct_return, "外层事务不应被内层污染");
+        assert!(txs[0].has_on_abort);
     }
 }

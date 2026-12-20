@@ -35,6 +35,8 @@ pub enum TokenKind {
     OrOr,
     /// `@`
     At,
+    /// `|`
+    Bar,
     Bang,
     Plus,
     Minus,
@@ -73,6 +75,7 @@ impl TokenKind {
             TokenKind::AndAnd => "&&",
             TokenKind::OrOr => "||",
             TokenKind::At => "@",
+            TokenKind::Bar => "|",
             TokenKind::Bang => "!",
             TokenKind::Plus => "+",
             TokenKind::Minus => "-",
@@ -220,6 +223,7 @@ impl<'a> Lexer<'a> {
             '<' => TokenKind::Lt,
             '!' => TokenKind::Bang,
             '@' => TokenKind::At,
+            '|' => TokenKind::Bar,
             '+' => TokenKind::Plus,
             '-' => TokenKind::Minus,
             '*' => TokenKind::Star,
