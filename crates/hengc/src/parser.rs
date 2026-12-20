@@ -1074,11 +1074,9 @@ fn parse_effects_block(tokens: &[Token]) -> Vec<EffectDecl> {
             // `versioned` 也可能作为独立的裸标志出现在参数列表中。
             if !versioned {
                 for part in parts.iter().skip(1) {
-                    if part.len() == 1 {
-                        if let TokenKind::Ident(ref s) = part[0].kind {
-                            if s == "versioned" {
-                                versioned = true;
-                            }
+                    if let Some(TokenKind::Ident(s)) = part.first().map(|t| &t.kind) {
+                        if s == "versioned" {
+                            versioned = true;
                         }
                     }
                 }
@@ -1146,6 +1144,9 @@ fn dotted_path_text(tokens: &[Token]) -> String {
 /// 把 `key: value` 形式的 token 序列拆成 (key, value)。
 /// 没有冒号时 key 为空串。
 fn split_named_arg(tokens: &[Token]) -> (String, String) {
+    if tokens.is_empty() {
+        return (String::new(), String::new());
+    }
     let mut depth = 0i32;
     for (i, t) in tokens.iter().enumerate() {
         match &t.kind {
