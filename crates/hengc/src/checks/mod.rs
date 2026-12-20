@@ -2,6 +2,7 @@
 
 pub mod contract;
 pub mod effects;
+pub mod idempotency;
 pub mod state;
 pub mod transaction;
 
@@ -17,6 +18,7 @@ pub fn check_ast(ast: &ProgramAst) -> Vec<Diagnostic> {
     effects::check_effects(ast, &mut diags);
     transaction::check_transactions(ast, &mut diags);
     contract::check_contract(ast, &mut diags);
+    idempotency::check_idempotency(ast, &mut diags);
     diags.sort_by(|a, b| a.line.cmp(&b.line).then(a.code.cmp(b.code)));
     diags
 }
