@@ -1,0 +1,129 @@
+//! 诊断模型与诊断码唯一真源。
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warn,
+}
+
+impl Severity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warn => "warn",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub severity: Severity,
+    pub rule: String,
+    pub line: usize,
+    pub message: String,
+}
+
+impl Diagnostic {
+    pub fn new(
+        code: &'static str,
+        severity: Severity,
+        rule: impl Into<String>,
+        line: usize,
+        message: impl Into<String>,
+    ) -> Self {
+        Diagnostic {
+            code,
+            severity,
+            rule: rule.into(),
+            line,
+            message: message.into(),
+        }
+    }
+
+    pub fn error(
+        code: &'static str,
+        rule: impl Into<String>,
+        line: usize,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::new(code, Severity::Error, rule, line, message)
+    }
+
+    pub fn warn(
+        code: &'static str,
+        rule: impl Into<String>,
+        line: usize,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::new(code, Severity::Warn, rule, line, message)
+    }
+}
+
+/// 全部诊断码的唯一真源。禁止在其他文件硬编码诊断码字符串。
+pub mod codes {
+    pub const E101_INVALID_TRANSITION: &str = "E101_INVALID_TRANSITION";
+    pub const W102_MISSING_CONCURRENCY_GUARD: &str = "W102_MISSING_CONCURRENCY_GUARD";
+    pub const W103_MISSING_ENSURES: &str = "W103_MISSING_ENSURES";
+    pub const E201_UNDECLARED_EFFECT: &str = "E201_UNDECLARED_EFFECT";
+    pub const E202_EFFECT_SCOPE_EXCEEDED: &str = "E202_EFFECT_SCOPE_EXCEEDED";
+    pub const E301_UNSAFE_TRANSACTION_EXIT: &str = "E301_UNSAFE_TRANSACTION_EXIT";
+    pub const E401_CONTRACT_UNVERIFIABLE: &str = "E401_CONTRACT_UNVERIFIABLE";
+    pub const E402_CONTEXT_SIDE_EFFECT: &str = "E402_CONTEXT_SIDE_EFFECT";
+    pub const E403_IDEMPOTENCY_ORDER: &str = "E403_IDEMPOTENCY_ORDER";
+    pub const E405_AFTER_SNAPSHOT_MISSING: &str = "E405_AFTER_SNAPSHOT_MISSING";
+    pub const E501_TYPE_MISMATCH: &str = "E501_TYPE_MISMATCH";
+    pub const E502_REFINEMENT_VIOLATION: &str = "E502_REFINEMENT_VIOLATION";
+    pub const E503_UNDECLARED_NAME: &str = "E503_UNDECLARED_NAME";
+}
+
+pub const ALL_CODES: [&str; 13] = [
+    codes::E101_INVALID_TRANSITION,
+    codes::W102_MISSING_CONCURRENCY_GUARD,
+    codes::W103_MISSING_ENSURES,
+    codes::E201_UNDECLARED_EFFECT,
+    codes::E202_EFFECT_SCOPE_EXCEEDED,
+    codes::E301_UNSAFE_TRANSACTION_EXIT,
+    codes::E401_CONTRACT_UNVERIFIABLE,
+    codes::E402_CONTEXT_SIDE_EFFECT,
+    codes::E403_IDEMPOTENCY_ORDER,
+    codes::E405_AFTER_SNAPSHOT_MISSING,
+    codes::E501_TYPE_MISMATCH,
+    codes::E502_REFINEMENT_VIOLATION,
+    codes::E503_UNDECLARED_NAME,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn severity_as_str_is_stable() {
+        assert_eq!(Severity::Error.as_str(), "error");
+        assert_eq!(Severity::Warn.as_str(), "warn");
+    }
+
+    #[test]
+    fn diagnostic_error_constructor_sets_fields() {
+        let d = Diagnostic::error(
+            codes::E101_INVALID_TRANSITION,
+            "ReserveStock",
+            42,
+            "目标状态非法",
+        );
+        assert_eq!(d.code, "E101_INVALID_TRANSITION");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(d.rule, "ReserveStock");
+        assert_eq!(d.line, 42);
+        assert_eq!(d.message, "目标状态非法");
+    }
+
+    #[test]
+    fn all_codes_has_no_duplicates_and_expected_length() {
+        let mut seen = std::collections::HashSet::new();
+        for c in ALL_CODES.iter() {
+            assert!(seen.insert(*c), "重复诊断码: {}", c);
+        }
+        assert_eq!(ALL_CODES.len(), 13);
+    }
+}
