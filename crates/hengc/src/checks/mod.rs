@@ -1,5 +1,6 @@
 //! 静态检查调度。所有检查模块只读 AST，产出 `Diagnostic`。
 
+pub mod effects;
 pub mod state;
 
 use crate::ast::ProgramAst;
@@ -11,6 +12,7 @@ use crate::parser::Parser;
 pub fn check_ast(ast: &ProgramAst) -> Vec<Diagnostic> {
     let mut diags: Vec<Diagnostic> = Vec::new();
     state::check_state(ast, &mut diags);
+    effects::check_effects(ast, &mut diags);
     diags.sort_by(|a, b| a.line.cmp(&b.line).then(a.code.cmp(b.code)));
     diags
 }
