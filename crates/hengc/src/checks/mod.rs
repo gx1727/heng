@@ -2,6 +2,7 @@
 
 pub mod effects;
 pub mod state;
+pub mod transaction;
 
 use crate::ast::ProgramAst;
 use crate::diagnostic::Diagnostic;
@@ -13,6 +14,7 @@ pub fn check_ast(ast: &ProgramAst) -> Vec<Diagnostic> {
     let mut diags: Vec<Diagnostic> = Vec::new();
     state::check_state(ast, &mut diags);
     effects::check_effects(ast, &mut diags);
+    transaction::check_transactions(ast, &mut diags);
     diags.sort_by(|a, b| a.line.cmp(&b.line).then(a.code.cmp(b.code)));
     diags
 }
