@@ -5,7 +5,6 @@
 
 use std::fmt::Write;
 
-use crate::ast::{Comparison, Operand};
 use crate::expr::{Arg, BinOp, Expr, MatchBody, OrHandler, Pattern, Stmt, UnOp};
 use crate::hir::{HirProgram, HirRule, HirTypeKind};
 
