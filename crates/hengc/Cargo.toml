@@ -3,7 +3,12 @@ name = "hengc"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.98"
-description = "Heng 语言前端与静态检查器"
+description = "Heng (衡) language frontend, static checker and Rust code generator"
+license = "Apache-2.0"
+repository = "https://github.com/gx1727/heng"
+homepage = "https://github.com/gx1727/heng#readme"
+keywords = ["programming-language", "compiler", "static-analysis", "contracts", "ai"]
+categories = ["compilers", "development-tools"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

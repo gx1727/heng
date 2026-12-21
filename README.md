@@ -1,2 +1,196 @@
-# heng
-Heng (衡) — a general-purpose language for human + AI development, with compiler-enforced contracts, state machines, and effect boundaries. Compiles to native via Rust.
+# 衡（Heng）语言
+
+> **规则有衡，实现有界。**
+
+Heng 是一门面向 **人 + AI 协同开发** 的通用编程语言。它把业务不变量、状态跃迁合法性和副作用范围写成 **编译器强制的契约**，而不是注释或口头约定：人负责 `intent` / `contract` / `effects`，AI 负责生成与迭代 `impl`，编译器负责裁判。
+
+[![CI](https://github.com/gx1727/heng/actions/workflows/ci.yml/badge.svg)](https://github.com/gx1727/heng/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.98%2B-orange.svg)](#开发)
+
+[English](README.en.md) · [设计总纲](docs/design/overview.md) · [v0.1 语言规范草案](docs/design/spec-v0.1.md) · [实现计划](docs/plans/)
+
+> **状态：v0.1 原型。** M0–M2 已完成；M3（AI 协同闭环）进行中：契约覆盖率、失败上下文、契约骨架生成已落地，Spec-to-Test 尚未实现。
+
+## 为什么是 Heng
+
+AI 写代码的瓶颈，已经从「能不能写出来」变成「写出来的东西敢不敢上」。Heng 的取舍是：
+
+- **主要护栏从内存安全转向业务契约。** 不把所有权 / 借用检查作为主要护栏，改用精炼类型、契约（`requires` / `checks` / `ensures`）、`effects` 白名单与状态机。目标是让 AI 的失败模式从借用错误，换成能被编译期拦截的业务语义错误。
+- **规则决定能做什么，实现决定怎么做到。** `impl` 可以由 AI 生成、反复重写；`contract` 与 `effects` 不能被悄悄放宽。
+- **契约不是注释。** 欠覆盖的写操作、越界副作用、非法状态跃迁会在 `hengc check` 阶段报错；运行时契约断言会携带 `before` / `after` 上下文。
+- **v0.1 后端是 Rust。** `hengc build` 生成一个可独立编译的 Rust 项目，最终产出原生可执行文件。契约与 effects 的语义定义在 HIR，Rust 只是第一个后端。
+
+## 当前能力
+
+当前原型已实现：
+
+- **语言前端与 HIR**：`type` 精炼类型、`schema` 实体、`enum`、`state` 状态机与合法跃迁，以及 `rule`（`intent` / `idempotency` / `context` / `contract` / `effects` / `impl`）和 `transaction` 事务块。
+- **静态检查**：规范草案中的 15 个诊断码（`E101`、`W102`、`W103`、`W104`、`E201`、`E202`、`E301`、`E401`–`E405`、`E501`–`E503`），覆盖非法跃迁、未声明副作用、事务内提前返回、契约不可验证 / 欠覆盖、`requires` 矛盾或冗余等。
+- **运行时与代码生成**：Rust 后端、内存与 SQLite 两种存储后端、乐观锁（`expected_version`）、事务与 `on_abort` 回滚、Outbox 事件入队、契约断言上下文。
+- **工具链命令**：`hengc check`、`hengc contract`、`hengc coverage`、`hengc build`、`hengc new rule`；诊断与报告支持稳定、可解析的 JSON 输出。
+
+尚未落地的能力见 [状态与路线图](#状态与路线图)。
+
+## 快速开始
+
+环境：Rust 1.98 及以上。
+
+```bash
+git clone git@github.com:gx1727/heng.git
+cd heng
+
+# 构建（或 cargo install --path crates/hengc 安装到 ~/.cargo/bin）
+cargo build --release -p hengc
+```
+
+以下示例假设使用 `hengc` 命令；也可以把 `hengc` 替换为 `cargo run -p hengc --`。
+
+```bash
+# 静态检查：无输出且退出码为 0 表示通过
+hengc check examples/valid_reserve_stock.heng
+
+# 查看诊断：非法状态跃迁会给出 E101，并伴随 W103
+hengc check examples/e101_invalid_transition.heng
+
+# JSON 诊断，便于 AI 与工具消费
+hengc check --format json examples/e201_undeclared_effect.heng
+
+# 分析 requires 前提：satisfied / unsatisfiable / runtime
+hengc contract examples/valid_reserve_stock.heng
+
+# 契约覆盖率报告：哪些写操作还没有被 ensures 覆盖
+hengc coverage examples/valid_reserve_stock.heng
+
+# 生成契约骨架（不会覆盖已有文件）
+hengc new rule --name ShipOrder --in examples
+
+# 生成 Rust 项目并编译为原生二进制（默认内存后端）
+hengc build --out /tmp/heng-out examples/valid_reserve_stock.heng
+/tmp/heng-out/target/debug/heng_app
+
+# SQLite 后端（首次构建会拉取 rusqlite）
+hengc build --db sqlite --out /tmp/heng-sqlite examples/valid_reserve_stock.heng
+HENG_DB_PATH=/tmp/heng.db /tmp/heng-sqlite/target/debug/heng_app
+```
+
+## 命令一览
+
+| 命令 | 作用 |
+|---|---|
+| `hengc check [--format text\|json] <文件>...` | 只跑前端的静态检查，不调用 cargo、不连数据库；有 error 时退出码为 1 |
+| `hengc contract [--format text\|json] <文件>...` | 用类型区间静态判定 `requires` 是恒成立、永不可满足还是需运行时断言；存在不可满足前提时退出码为 1 |
+| `hengc coverage [--format text\|json] <文件>...` | 输出每条 rule 的契约覆盖率与未覆盖缺口 |
+| `hengc build [--out <目录>] [--db memory\|sqlite] <文件>...` | 生成 Rust 项目并执行 `cargo build`，默认输出到 `heng-out/` |
+| `hengc new rule --name <名字> [--in <目录>]` | 扫描目录中的 `.heng`，生成通过自身检查器（零诊断）的 rule 契约骨架；目标文件已存在时报错且不覆盖 |
+
+## 语言一瞥
+
+下面的片段节选并简化自 [`examples/valid_reserve_stock.heng`](examples/valid_reserve_stock.heng)：
+
+```heng
+state ReservationStatus {
+  Pending;
+  Reserved;
+  Released;
+  Consumed;
+
+  transitions {
+    Pending  -> Reserved;
+    Pending  -> Released;
+    Reserved -> Consumed;
+    Reserved -> Released;
+  }
+}
+
+rule ReserveStock(
+  sku_id: SkuId,
+  order_id: OrderId,
+  qty: Quantity
+): Result<ReservationStatus, ReserveError> {
+  intent {
+    "按订单与商品幂等锁定库存；在单一事务内完成扣库、预占状态跃迁与 outbox 事件入队。"
+  }
+
+  idempotency {
+    key: (order_id, sku_id);
+    match_fields: [qty];
+    replay: return_previous_result;
+  }
+
+  context {
+    sku_before: Option<Sku> = db.Sku.get(sku_id);
+  }
+
+  contract {
+    requires(qty >= 1);
+    checks { sku_before.is_some(); }
+    ensures(result.is_ok() implies
+      sku_after.available_qty == sku_before.available_qty - qty);
+  }
+
+  effects {
+    write(db.Sku, by: sku_id, max_rows: 1, versioned);
+    emit(event.StockReserved(order_id, sku_id, qty), delivery: outbox);
+  }
+
+  impl @ai {
+    // ...
+  }
+}
+```
+
+完整示例见 [`examples/`](examples/)。其中 `e101_*`、`e201_*`、`e301_*`、`e404_*`、`e405_*` 分别演示被静态拦截的典型错误，`malformed.heng` 演示畸形输入不会让检查器 panic。
+
+## 仓库结构
+
+```text
+.
+├── crates/hengc/           # hengc：前端、静态检查、HIR、代码生成、运行时
+│   ├── src/
+│   └── tests/
+├── examples/               # .heng 示例（含错误样例）
+├── docs/
+│   ├── design/             # 设计总纲、v0.1 规范草案、命名与方向
+│   ├── prototype/          # Rust 校验器原型代码
+│   └── plans/              # 里程碑实施计划（历史过程存档）
+├── Cargo.toml              # cargo workspace
+├── README.en.md            # English README
+└── LICENSE                 # Apache-2.0
+```
+
+## 状态与路线图
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| M0 地基 | cargo workspace、前端骨架、`hengc check`、初始诊断码 | 已完成 |
+| M1 静态护栏 | 精炼类型、状态机、effects 白名单、契约可验证性、完整诊断码表 | 已完成 |
+| M2 可执行 | HIR、Rust 后端 codegen、事务 / 乐观锁 / Outbox、内存与 SQLite 后端、原生二进制 | 已完成 |
+| M3 AI 闭环 | JSON 诊断、契约覆盖率、失败上下文、契约骨架生成、Spec-to-Test | 进行中：前四项已完成，Spec-to-Test 待实现 |
+| M4 体验 | 增量校验（目标 < 300ms）、双视图、LSP 骨架 | 规划中 |
+
+设计上尚未在当前原型落地的能力包括：Spec-to-Test（`hengc spec test`）、双视图（`hengc view`）、LSP、增量校验、`function` / 模块导入等；以 [设计总纲](docs/design/overview.md) 与 [v0.1 规范草案](docs/design/spec-v0.1.md) 为准。
+
+## 开发
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+CI 会执行上述三项。集成测试会实际生成并编译 Rust 项目（含 SQLite 后端），首次运行需要网络拉取 `rusqlite`。
+
+## 文档
+
+- [设计总纲](docs/design/overview.md)：做什么、不做什么，以及关键设计决策与取舍。
+- [v0.1 语言规范草案](docs/design/spec-v0.1.md)：语法示例、语义约定与诊断码表。
+- [命名与整体定位](docs/design/positioning.md)。
+- [发展方向](docs/design/direction.md) 与 [设计方向](docs/design/design-direction.md)：为什么面向人机协同、为什么把契约作为一等公民。
+- [Rust 校验器原型](docs/prototype/rust-checker-prototype.md)：`hengc` 的代码来源。
+- [实现计划](docs/plans/)：各里程碑的实施计划，属于开发过程存档，文中路径与“待办”勾选状态不代表当前代码状态。
+- [文档索引](docs/README.md)。
+
+## 许可
+
+[Apache License 2.0](LICENSE)。
