@@ -28,7 +28,15 @@ pub fn rust_type_name(hir: &HirProgram, name: &str) -> String {
         "Duration" => "i64".to_string(),
         "Option" | "Result" | "List" | "Map" => name.to_string(),
         _ => {
-            if hir.types.iter().any(|t| t.name == base) {
+            // schema 实体 → 生成的 `XxxRow` 结构体。
+            if hir.schemas.iter().any(|s| s.entity == base) {
+                return schema_struct_name(base);
+            }
+            // 声明的类型、状态、枚举都是合法的类型名。
+            if hir.types.iter().any(|t| t.name == base)
+                || hir.states.iter().any(|s| s.name == base)
+                || hir.enums.iter().any(|e| e.name == base)
+            {
                 base.to_string()
             } else {
                 // 未知类型回退：不 panic，也不生成非法 Rust。
@@ -270,5 +278,19 @@ mod tests {
         let code = gen("type SkuId = Id<Sku>; schema { Sku { id: SkuId; } }");
         assert!(code.contains("pub struct SkuRow {"), "{}", code);
         assert!(code.contains("pub struct SkuId(pub u64);"), "{}", code);
+    }
+
+    #[test]
+    fn state_and_enum_names_are_valid_field_types() {
+        let code = gen("state ReservationStatus { Pending; } enum Kind { A; }
+             schema { Res { status: ReservationStatus; kind: Kind; } }");
+        assert!(code.contains("pub status: ReservationStatus,"), "{}", code);
+        assert!(code.contains("pub kind: Kind,"), "{}", code);
+    }
+
+    #[test]
+    fn schema_entity_as_field_type_maps_to_row_struct() {
+        let code = gen("schema { Sku { id: Int; } Order { sku: Sku; } }");
+        assert!(code.contains("pub sku: SkuRow,"), "{}", code);
     }
 }
