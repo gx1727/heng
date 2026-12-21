@@ -6,14 +6,23 @@ use crate::ast::*;
 use crate::expr::{Arg, BinOp, Block, Expr, MatchArm, MatchBody, OrHandler, Pattern, Stmt, UnOp};
 use crate::lexer::{Token, TokenKind};
 
+/// 块嵌套上限：病态输入（如数千层 `{}`）必须在可控深度内停止解析，
+/// 否则递归下降会栈溢出——「永不 panic」也包含不因栈耗尽而 abort。
+const MAX_BLOCK_DEPTH: usize = 64;
+
 pub struct Parser {
     tokens: Vec<Token>,
     idx: usize,
+    block_depth: usize,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, idx: 0 }
+        Self {
+            tokens,
+            idx: 0,
+            block_depth: 0,
+        }
     }
 
     pub fn parse_program(&mut self) -> ProgramAst {
@@ -930,15 +939,23 @@ impl Parser {
 
     /// 解析 `{ ... }` 语句块。
     pub fn parse_block(&mut self) -> Option<Block> {
+        if self.block_depth >= MAX_BLOCK_DEPTH {
+            // 超过上限：放弃该块，上层会跳过一个 token 继续，避免无限递归。
+            return None;
+        }
         let tokens = self.collect_brace_block()?;
-        Some(Block {
-            stmts: self.parse_stmt_list(tokens),
-        })
+        let saved = self.block_depth;
+        self.block_depth += 1;
+        let stmts = self.parse_stmt_list(tokens);
+        self.block_depth = saved;
+        Some(Block { stmts })
     }
 
     /// 解析一串 token 为语句序列。
     pub fn parse_stmt_list(&mut self, tokens: Vec<Token>) -> Vec<Stmt> {
         let mut sub = Parser::new(tokens);
+        // 继承嵌套深度：`parse_stmt_list` 会新建 Parser，不继承就绕过了上限。
+        sub.block_depth = self.block_depth;
         let mut out = Vec::new();
         while !matches!(sub.peek().kind, TokenKind::Eof) {
             match sub.parse_stmt() {
