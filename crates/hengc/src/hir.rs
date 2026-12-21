@@ -69,6 +69,33 @@ pub struct HirRule {
     pub params: Vec<HirParam>,
     pub return_type: Option<String>,
     pub intent: Option<String>,
+    pub contract: HirContract,
+    pub effects: Vec<HirEffect>,
+    pub context: Vec<HirContextBinding>,
+    pub body: Vec<crate::expr::Stmt>,
+}
+
+/// 契约三段式。
+#[derive(Debug, Clone, Default)]
+pub struct HirContract {
+    pub requires: Vec<crate::ast::RequireDecl>,
+    pub checks: Vec<String>,
+    pub ensures: Vec<crate::ast::EnsureDecl>,
+}
+
+/// 声明的能力（读/写/事件）。
+#[derive(Debug, Clone)]
+pub struct HirEffect {
+    pub kind: String,
+    pub target: String,
+}
+
+/// context 绑定（只读快照）。
+#[derive(Debug, Clone)]
+pub struct HirContextBinding {
+    pub name: String,
+    pub entity: Option<String>,
+    pub ty: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +152,41 @@ pub fn build_hir(ast: &ProgramAst) -> HirProgram {
                 .collect(),
             return_type: r.return_type.clone(),
             intent: r.intent.clone(),
+            contract: HirContract {
+                requires: r
+                    .contract
+                    .as_ref()
+                    .map(|c| c.requires.clone())
+                    .unwrap_or_default(),
+                checks: r
+                    .contract
+                    .as_ref()
+                    .map(|c| c.checks.clone())
+                    .unwrap_or_default(),
+                ensures: r
+                    .contract
+                    .as_ref()
+                    .map(|c| c.ensures.clone())
+                    .unwrap_or_default(),
+            },
+            effects: r
+                .effects
+                .iter()
+                .map(|e| HirEffect {
+                    kind: e.kind.clone(),
+                    target: e.target.clone(),
+                })
+                .collect(),
+            context: r
+                .context_bindings
+                .iter()
+                .map(|c| HirContextBinding {
+                    name: c.name.clone(),
+                    entity: c.entity.clone(),
+                    ty: None,
+                })
+                .collect(),
+            body: r.impl_body.clone(),
         });
     }
     program

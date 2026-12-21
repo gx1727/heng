@@ -81,6 +81,45 @@ pub fn type_interval(ty: &str, ast: &ProgramAst) -> Option<Interval> {
     None
 }
 
+/// 解析 HIR 中一个类型名对应的取值区间；非数值类型返回 `None`。
+pub fn type_interval_hir(ty: &str, hir: &crate::hir::HirProgram) -> Option<Interval> {
+    let mut current = ty.to_string();
+    for _ in 0..16 {
+        let t = hir.types.iter().find(|t| t.name == current)?;
+        match &t.kind {
+            crate::hir::HirTypeKind::Int { min, max } => {
+                return Some(Interval {
+                    min: *min,
+                    max: *max,
+                })
+            }
+            crate::hir::HirTypeKind::Decimal { min, max, .. } => {
+                return Some(Interval {
+                    min: *min,
+                    max: *max,
+                })
+            }
+            crate::hir::HirTypeKind::Alias { target } => current = target.clone(),
+            crate::hir::HirTypeKind::Id { .. } => return None,
+        }
+    }
+    None
+}
+
+/// 收集 HIR rule 各参数的取值区间。
+pub fn hir_param_intervals(
+    hir: &crate::hir::HirProgram,
+    params: &[crate::hir::HirParam],
+) -> HashMap<String, Interval> {
+    let mut out = HashMap::new();
+    for p in params {
+        if let Some(iv) = type_interval_hir(&p.ty, hir) {
+            out.insert(p.name.clone(), iv);
+        }
+    }
+    out
+}
+
 /// 取一个操作数的区间；无法确定时返回 `None`。
 pub fn operand_interval(op: &Operand, intervals: &HashMap<String, Interval>) -> Option<Interval> {
     match op {
