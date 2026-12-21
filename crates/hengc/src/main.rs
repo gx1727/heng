@@ -68,6 +68,24 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     match command.as_str() {
         "check" => run_check(&paths, format),
         "contract" => run_contract(&paths, format),
+        "coverage" => {
+            let programs = load_programs(&paths)?;
+            let mut hir = hengc::hir::HirProgram::default();
+            for ast in &programs {
+                let h = hengc::hir::build_hir(ast);
+                hir.types.extend(h.types);
+                hir.schemas.extend(h.schemas);
+                hir.states.extend(h.states);
+                hir.enums.extend(h.enums);
+                hir.rules.extend(h.rules);
+            }
+            let fmt = match format {
+                Format::Json => "json",
+                Format::Text => "text",
+            };
+            print!("{}", hengc::coverage::coverage_report(&hir, fmt));
+            Ok(ExitCode::from(0))
+        }
         "build" => {
             let dir = out_dir.unwrap_or_else(|| DEFAULT_OUT_DIR.to_string());
             let mode = db_mode.unwrap_or_else(|| "memory".to_string());
