@@ -26,15 +26,20 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
     if args.is_empty() {
-        return Err("用法:\n  hengc check [--format text|json] <文件>...\n  hengc contract [--format text|json] <文件>...\n  hengc coverage [--format text|json] <文件>...\n  hengc build [--out <目录>] [--db memory|sqlite] <文件>...\n  hengc new rule --name <名字> [--in <目录>]".to_string());
+        return Err("用法:\n  hengc check [--format text|json] <文件>...\n  hengc contract [--format text|json] <文件>...\n  hengc coverage [--format text|json] <文件>...\n  hengc build [--out <目录>] [--db memory|sqlite] <文件>...\n  hengc new rule --name <名字> [--in <目录>]\n  hengc spec test [--out <目录>] <文件>...".to_string());
     }
     let mut idx = 0usize;
     let command = args[0].clone();
     idx += 1;
-    // `new rule --name ...` 的 `rule` 是子命令的一部分，先跳过它再解析选项。
+    // 子命令词（`new rule` / `spec test`）是子命令的一部分，先跳过它再解析选项。
     if command == "new" {
         if args.get(1).map(|s| s.as_str()) != Some("rule") {
             return Err("用法: hengc new rule --name <名字> [--in <目录>]".to_string());
+        }
+        idx = 2;
+    } else if command == "spec" {
+        if args.get(1).map(|s| s.as_str()) != Some("test") {
+            return Err("用法: hengc spec test [--out <目录>] <文件>...".to_string());
         }
         idx = 2;
     }
@@ -120,6 +125,32 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             std::fs::write(&out_file, text).map_err(|e| e.to_string())?;
             println!("已生成 {}", out_file.display());
             Ok(ExitCode::from(0))
+        }
+        "spec" => {
+            // `hengc spec test [--out <目录>] [--db <memory|sqlite>] <文件>...`
+            // 跳过 `test` 子命令词。
+            let paths: Vec<String> = paths
+                .iter()
+                .skip_while(|p| p.as_str() == "test")
+                .cloned()
+                .collect();
+            let programs = load_programs(&paths)?;
+            let mut hir = hengc::hir::HirProgram::default();
+            for ast in &programs {
+                let h = hengc::hir::build_hir(ast);
+                hir.types.extend(h.types);
+                hir.schemas.extend(h.schemas);
+                hir.states.extend(h.states);
+                hir.enums.extend(h.enums);
+                hir.rules.extend(h.rules);
+            }
+            let dir = PathBuf::from(
+                out_dir
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_OUT_DIR.to_string()),
+            );
+            let mode = db_mode.clone().unwrap_or_else(|| "memory".to_string());
+            run_spec_test(&hir, &dir, &mode)
         }
         "coverage" => {
             let programs = load_programs(&paths)?;
@@ -324,15 +355,23 @@ edition = "2021"
 rusqlite = { version = "0.40", features = ["bundled"] }
 "#;
 
-fn project_main_rs(db_mode: &str) -> String {
+/// 生成项目的 `src/lib.rs`（供集成测试 `use heng_app::app::*`）。
+fn project_lib_rs(db_mode: &str) -> String {
     let mut out = String::from(
-        "#![allow(dead_code, unused_variables, unused_mut)]\n\nmod app;\nmod runtime;\n",
+        "#![allow(dead_code, unused_variables, unused_mut)]\n\npub mod app;\npub mod runtime;\n",
     );
     if db_mode == "sqlite" {
-        out.push_str("mod runtime_sqlite;\n");
+        out.push_str("pub mod runtime_sqlite;\n");
     }
-    out.push_str("\nfn main() {\n    app::print_api();\n    app::run_demo();\n}\n");
     out
+}
+
+/// 生成项目的 `src/main.rs`。
+fn project_main_rs(db_mode: &str) -> String {
+    let _ = db_mode;
+    String::from(
+        "#![allow(dead_code, unused_variables, unused_mut)]\n\nuse heng_app::app;\n\nfn main() {\n    app::print_api();\n    app::run_demo();\n}\n",
+    )
 }
 
 /// `hengc build`：生成 cargo 项目并编译，产出原生可执行文件。
@@ -382,6 +421,8 @@ fn run_build(paths: &[String], out_dir: &Path, db_mode: &str) -> Result<ExitCode
         ),
     )
     .map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("src/lib.rs"), project_lib_rs(db_mode))
+        .map_err(|e| e.to_string())?;
     std::fs::write(out_dir.join("src/main.rs"), project_main_rs(db_mode))
         .map_err(|e| e.to_string())?;
 
@@ -398,6 +439,43 @@ fn run_build(paths: &[String], out_dir: &Path, db_mode: &str) -> Result<ExitCode
     println!(
         "构建完成: {}",
         out_dir.join("target/debug/heng_app").display()
+    );
+    Ok(ExitCode::from(0))
+}
+
+/// `hengc spec test`：生成契约边界用例并运行 `cargo test`。
+fn run_spec_test(
+    hir: &hengc::hir::HirProgram,
+    dir: &Path,
+    db_mode: &str,
+) -> Result<ExitCode, String> {
+    // 生成项目（若已存在则只更新测试文件）。
+    let srcs: Vec<PathBuf> = Vec::new();
+    let _ = srcs;
+    if !dir.join("Cargo.toml").exists() {
+        return Err(format!(
+            "{} 下没有 Cargo.toml；请先用 hengc build 生成项目",
+            dir.display()
+        ));
+    }
+    let tests = hengc::spectest::generate_spec_tests(hir);
+    std::fs::create_dir_all(dir.join("tests")).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("tests/spec_generated.rs"), tests).map_err(|e| e.to_string())?;
+
+    // 运行测试。
+    let manifest = dir.join("Cargo.toml");
+    let status = std::process::Command::new("cargo")
+        .args(["test", "--manifest-path", manifest.to_str().unwrap_or("")])
+        .status()
+        .map_err(|e| format!("无法启动 cargo: {}", e))?;
+    if !status.success() {
+        eprintln!("hengc: 生成的契约测试未通过");
+        return Ok(ExitCode::from(1));
+    }
+    let _ = db_mode;
+    println!(
+        "契约测试通过: {}",
+        dir.join("tests/spec_generated.rs").display()
     );
     Ok(ExitCode::from(0))
 }

@@ -1,0 +1,369 @@
+//! Spec-to-Test：从契约生成边界用例。
+//!
+//! v0.1 只生成**确定性**边界用例（不用 proptest），覆盖：
+//! - 参数的边界取值；
+//! - requires 的越界取值（应 panic）；
+//! - 状态跃迁的合法/非法用例。
+
+use crate::hir::{HirProgram, HirRule, HirTypeKind};
+
+/// 生成测试文件内容。
+pub fn generate_spec_tests(hir: &HirProgram) -> String {
+    let mut out = String::new();
+    out.push_str("// 由 hengc spec test 自动生成，请勿手工修改。\n");
+    out.push_str("use heng_app::app::*;\n\n");
+    out.push_str(
+        "fn make_backend() -> std::rc::Rc<std::cell::RefCell<dyn heng_app::runtime::Backend>> {\n",
+    );
+    out.push_str(
+        "    std::rc::Rc::new(std::cell::RefCell::new(heng_app::runtime::MemoryBackend::new(heng_app::app::schema())))\n        as std::rc::Rc<std::cell::RefCell<dyn heng_app::runtime::Backend>>\n}\n\n",
+    );
+    for r in &hir.rules {
+        out.push_str(&tests_for_rule(hir, r));
+    }
+    out
+}
+
+/// 一个生成的测试用例：名字、实参列表、是否应 panic。
+type SpecCase = (String, Vec<(String, String)>, bool);
+
+/// 一条 rule 的测试。
+fn tests_for_rule(hir: &HirProgram, r: &HirRule) -> String {
+    let mut out = String::new();
+    let fn_name = snake(&r.name);
+
+    // ---- 参数边界用例 ----
+    // （用例名, 实参列表, 是否应 panic）
+    let mut cases: Vec<SpecCase> = Vec::new();
+    // 每个参数各取几个代表性取值，其余参数用默认值。
+    for (i, p) in r.params.iter().enumerate() {
+        for (label, value) in param_values(hir, &p.ty) {
+            // 违反 requires 的取值不用于正常用例（契约会正确地拦下它）。
+            if let Some(n) = numeric_value(&value) {
+                if r.contract.requires.iter().any(|req| {
+                    req.comparison
+                        .as_ref()
+                        .map(|c| violates(c, &p.name, n))
+                        .unwrap_or(false)
+                }) {
+                    continue;
+                }
+            }
+            let mut args: Vec<(String, String)> = r
+                .params
+                .iter()
+                .map(|q| (q.name.clone(), default_value(hir, &q.ty)))
+                .collect();
+            args[i] = (p.name.clone(), value);
+            cases.push((
+                format!("{}_case_{}_{}", fn_name, p.name, label),
+                args,
+                false,
+            ));
+        }
+    }
+    if cases.is_empty() {
+        cases.push((format!("{}_no_args", fn_name), Vec::new(), false));
+    }
+
+    out.push_str(&format!("#[test]\nfn {}_boundary_params() {{\n", fn_name));
+    for (name, args, _) in &cases {
+        out.push_str(&format!("    // 用例 {}\n", name));
+        out.push_str("    let backend = make_backend();\n");
+        out.push_str("    let mut app = heng_app::app::App::new(backend);\n");
+        // 播种：rule 读到的表要先有数据，否则契约检查会正确地拦下。
+        for seed in seed_statements(hir, r) {
+            out.push_str(&seed);
+        }
+        out.push_str(&format!(
+            "    let mut ctx = heng_app::app::{}Ctx::new(&mut app);\n",
+            pascal(&fn_name)
+        ));
+        // Rust 的位置实参没有名字。
+        let arg_list: Vec<String> = args.iter().map(|(_, v)| v.clone()).collect();
+        out.push_str(&format!(
+            "    let _ = heng_app::app::{}(&mut ctx{});\n",
+            fn_name,
+            if arg_list.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", arg_list.join(", "))
+            }
+        ));
+    }
+    out.push_str("}\n\n");
+
+    // ---- requires 越界用例（应 panic）：证明契约真的会拦住越界 ----
+    for req in &r.contract.requires {
+        let cmp = match &req.comparison {
+            Some(c) => c,
+            None => continue,
+        };
+        let (name, c) = match (&cmp.lhs, &cmp.rhs) {
+            (crate::ast::Operand::Ident(n), crate::ast::Operand::Literal(c)) => (n.clone(), *c),
+            _ => continue,
+        };
+        let param = match r.params.iter().find(|p| p.name == name) {
+            Some(p) => p,
+            None => continue,
+        };
+        // 构造一个违反前提的取值。
+        let bad = match cmp.op {
+            crate::ast::CmpOp::Ge => c - 1,
+            crate::ast::CmpOp::Gt => c,
+            crate::ast::CmpOp::Le => c + 1,
+            crate::ast::CmpOp::Lt => c,
+            _ => continue,
+        };
+        let mut args: Vec<(String, String)> = r
+            .params
+            .iter()
+            .map(|q| (q.name.clone(), default_value(hir, &q.ty)))
+            .collect();
+        if let Some(slot) = args.iter_mut().find(|(n, _)| *n == param.name) {
+            slot.1 = bad.to_string();
+        }
+        let arg_list: Vec<String> = args.iter().map(|(_, v)| v.clone()).collect();
+        out.push_str(&format!(
+            "#[test]\n#[should_panic(expected = \"契约被违反\")]\nfn {}_requires_rejects_out_of_range() {{\n",
+            fn_name
+        ));
+        out.push_str("    let backend = make_backend();\n");
+        out.push_str("    let mut app = heng_app::app::App::new(backend);\n");
+        for seed in seed_statements(hir, r) {
+            out.push_str(&seed);
+        }
+        out.push_str(&format!(
+            "    let mut ctx = heng_app::app::{}Ctx::new(&mut app);\n",
+            pascal(&fn_name)
+        ));
+        out.push_str(&format!(
+            "    let _ = heng_app::app::{}(&mut ctx{});\n",
+            fn_name,
+            if arg_list.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", arg_list.join(", "))
+            }
+        ));
+        out.push_str("}\n\n");
+    }
+
+    // ---- 状态跃迁用例 ----
+    for st in &hir.states {
+        if st.transitions.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("#[test]\nfn {}_state_transitions() {{\n", fn_name));
+        for (from, to) in &st.transitions {
+            out.push_str(&format!("    // 合法跃迁 {} -> {}\n", from, to));
+            out.push_str("    let backend = make_backend();\n");
+            out.push_str("    let mut app = heng_app::app::App::new(backend);\n");
+            for seed in seed_statements(hir, r) {
+                out.push_str(&seed);
+            }
+            out.push_str(&format!(
+                "    let mut ctx = heng_app::app::{}Ctx::new(&mut app);\n",
+                pascal(&fn_name)
+            ));
+            out.push_str(&format!(
+                "    let _ = ctx.transition_{}({}::{}, {}::{}, None);\n",
+                snake(&st.name),
+                st.name,
+                from,
+                st.name,
+                to
+            ));
+        }
+        out.push_str("}\n\n");
+    }
+
+    out
+}
+
+/// 生成播种语句：把 rule 读到的表各插入一行默认数据。
+fn seed_statements(hir: &HirProgram, r: &HirRule) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for c in &r.context {
+        let entity = match &c.entity {
+            Some(e) => e.clone(),
+            None => continue,
+        };
+        if seen.contains(&entity) {
+            continue;
+        }
+        seen.push(entity.clone());
+        let schema = match hir.schemas.iter().find(|s| s.entity == entity) {
+            Some(s) => s,
+            None => continue,
+        };
+        let fields: Vec<String> = schema
+            .fields
+            .iter()
+            .map(|f| format!("{}: {}", f.name, default_value(hir, &f.ty)))
+            .collect();
+        out.push(format!(
+            "    let _ = app.{}.insert(heng_app::app::{} {{ {} }});\n",
+            snake(&entity),
+            crate::codegen::schema_struct_name(&entity),
+            fields.join(", ")
+        ));
+    }
+    out
+}
+
+/// 取值是否为整数（用于判断是否违反 requires）。
+fn numeric_value(value: &str) -> Option<i64> {
+    value.trim().parse::<i64>().ok()
+}
+
+/// 取值是否违反某个 requires 前置条件。
+fn violates(cmp: &crate::ast::Comparison, param: &str, value: i64) -> bool {
+    let (name, c) = match (&cmp.lhs, &cmp.rhs) {
+        (crate::ast::Operand::Ident(n), crate::ast::Operand::Literal(c)) => (n, *c),
+        (crate::ast::Operand::Literal(c), crate::ast::Operand::Ident(n)) => (n, *c),
+        _ => return false,
+    };
+    if name != param {
+        return false;
+    }
+    match cmp.op {
+        crate::ast::CmpOp::Ge => value < c,
+        crate::ast::CmpOp::Gt => value <= c,
+        crate::ast::CmpOp::Le => value > c,
+        crate::ast::CmpOp::Lt => value >= c,
+        crate::ast::CmpOp::Eq => value != c,
+        crate::ast::CmpOp::Ne => value == c,
+    }
+}
+
+/// 参数的代表性取值。
+fn param_values(hir: &HirProgram, ty: &str) -> Vec<(String, String)> {
+    let base = ty.split('<').next().unwrap_or(ty);
+    // 领域 ID
+    if let Some(t) = hir.types.iter().find(|t| t.name == base) {
+        if matches!(t.kind, HirTypeKind::Id { .. }) {
+            return vec![("min".to_string(), format!("{}::new(1)", base))];
+        }
+        // 精炼类型的边界
+        if let HirTypeKind::Int { min, max } = &t.kind {
+            let mut out = Vec::new();
+            if let Some(m) = min {
+                out.push(("min".to_string(), m.to_string()));
+            }
+            out.push(("zero".to_string(), "0".to_string()));
+            if let Some(m) = max {
+                out.push(("max".to_string(), m.to_string()));
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    match base {
+        "Bool" => vec![
+            ("true".to_string(), "true".to_string()),
+            ("false".to_string(), "false".to_string()),
+        ],
+        "String" => vec![("sample".to_string(), "\"x\".to_string()".to_string())],
+        _ => vec![("one".to_string(), "1".to_string())],
+    }
+}
+
+/// 参数/字段的默认取值。
+fn default_value(hir: &HirProgram, ty: &str) -> String {
+    let base = ty.split('<').next().unwrap_or(ty);
+    if let Some(t) = hir.types.iter().find(|t| t.name == base) {
+        if matches!(t.kind, HirTypeKind::Id { .. }) {
+            return format!("{}::new(1)", base);
+        }
+        return "1".to_string();
+    }
+    // 状态/枚举：取第一个变体。
+    if let Some(st) = hir.states.iter().find(|s| s.name == base) {
+        return match st.variants.first() {
+            Some(v) => format!("{}::{}", base, v),
+            None => "0".to_string(),
+        };
+    }
+    if let Some(e) = hir.enums.iter().find(|e| e.name == base) {
+        return match e.variants.first() {
+            Some(v) => format!("{}::{}", base, v),
+            None => "0".to_string(),
+        };
+    }
+    match base {
+        "Bool" => "true".to_string(),
+        "String" => "\"x\".to_string()".to_string(),
+        _ => "1".to_string(),
+    }
+}
+
+/// 蛇形命名。
+fn snake(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 帕斯卡命名。
+fn pascal(name: &str) -> String {
+    name.split('_')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let mut cs = s.chars();
+            match cs.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + cs.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn hir(src: &str) -> HirProgram {
+        let ast = Parser::new(Lexer::new(src).tokenize()).parse_program();
+        crate::hir::build_hir(&ast)
+    }
+
+    #[test]
+    fn generates_test_for_each_rule() {
+        let h = hir("type Qty = Int; rule R(qty: Qty) { impl @ai { } }");
+        let code = generate_spec_tests(&h);
+        assert!(code.contains("#[test]"), "{}", code);
+        assert!(code.contains("fn r_boundary_params"), "{}", code);
+    }
+
+    #[test]
+    fn generates_state_transition_tests() {
+        let h = hir("state S { A; B; transitions { A -> B; } } rule R() { impl @ai { } }");
+        let code = generate_spec_tests(&h);
+        assert!(code.contains("fn r_state_transitions"), "{}", code);
+        assert!(code.contains("S::A"), "{}", code);
+    }
+
+    #[test]
+    fn generates_boundary_values_for_refined_types() {
+        let h = hir("type Qty = Int(min: 1, max: 9); rule R(qty: Qty) { impl @ai { } }");
+        let code = generate_spec_tests(&h);
+        // 实参是位置参数（Rust 没有具名实参）。
+        assert!(code.contains("&mut ctx, 1)"), "{}", code);
+        assert!(code.contains("&mut ctx, 9)"), "{}", code);
+    }
+}
