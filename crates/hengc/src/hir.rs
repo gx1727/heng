@@ -55,6 +55,8 @@ pub struct HirField {
 pub struct HirState {
     pub name: String,
     pub variants: Vec<String>,
+    /// 合法跃迁（from → to）。
+    pub transitions: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +137,11 @@ pub fn build_hir(ast: &ProgramAst) -> HirProgram {
         program.states.push(HirState {
             name: s.name.clone(),
             variants: s.variants.clone(),
+            transitions: s
+                .transitions
+                .iter()
+                .map(|t| (t.from.clone(), t.to.clone()))
+                .collect(),
         });
     }
     for e in &ast.enums {

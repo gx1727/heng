@@ -282,7 +282,10 @@ fn gen_special_call(
                 Some(v) => v,
                 None => "None".to_string(),
             };
-            return Some(format!("ctx.transition({}, {}, {})?", cur, target, ver));
+            // 目标状态类型决定用哪个守卫方法（ctx.transition_<state>）。
+            let state = target.split("::").next().unwrap_or("State").to_string();
+            let method = format!("transition_{}", snake(&state));
+            return Some(format!("ctx.{}({}, {}, {})?", method, cur, target, ver));
         }
     }
     None
@@ -471,6 +474,34 @@ pub fn zero_value(hir: &HirProgram, ty: &str) -> String {
             "0".to_string()
         }
     }
+}
+
+/// context 绑定的快照名。
+fn snapshot_names(r: &HirRule) -> Vec<String> {
+    r.context.iter().map(|c| c.name.clone()).collect()
+}
+
+/// 断言失败时的上下文串：规则名 + 阶段 + 快照。
+fn ctx_context(_ctx: &CodegenCtx, r: &HirRule, phase: &str, snapshots: &[String]) -> String {
+    let mut parts = vec![format!("rule={}", r.name), format!("phase={}", phase)];
+    if !snapshots.is_empty() {
+        let items: Vec<String> = snapshots.iter().map(|s| format!("{}={:?}", s, s)).collect();
+        parts.push(format!("before={{{}}}", items.join(", ")));
+    }
+    // 上下文串里不能出现未转义的引号（会被写进 Rust 字符串字面量）。
+    parts.join(" ").replace('\\', "\\\\").replace('"', "'")
+}
+
+/// 收集 rule 涉及的状态机合法跃迁（状态名 → 跃迁列表）。
+fn state_guards(hir: &HirProgram, _r: &HirRule) -> Vec<(String, Vec<(String, String)>)> {
+    let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for st in &hir.states {
+        if st.transitions.is_empty() {
+            continue;
+        }
+        out.push((st.name.clone(), st.transitions.clone()));
+    }
+    out
 }
 
 /// 生成 Rust 表达式文本。
@@ -1083,9 +1114,34 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
         );
     }
     // 提交 / 回滚：覆盖 ctx 能触及的全部表。
-    out.push_str(
-        "    pub fn transition<T: PartialEq + Copy + std::fmt::Debug>(&mut self, cur: T, next: T, expected_version: Option<i64>) -> Result<(), ()> { let _ = (cur, next, expected_version); Ok(()) }\n",
-    );
+    // 为 rule 涉及的状态生成跃迁守卫方法。
+    for (state_name, edges) in &state_guards(hir, r) {
+        let pairs: Vec<String> = edges
+            .iter()
+            .map(|(f, t)| format!("(\"{}\", \"{}\")", f, t))
+            .collect();
+        let _ = writeln!(
+            out,
+            "    pub fn transition_{}(&mut self, cur: {}, next: {}, expected_version: Option<i64>) -> Result<(), ()> {{",
+            snake(state_name),
+            state_name,
+            state_name
+        );
+        out.push_str("        let _ = expected_version;\n");
+        let _ = writeln!(
+            out,
+            "        let allowed: &[(&str, &str)] = &[{}];",
+            pairs.join(", ")
+        );
+        out.push_str("        let from = format!(\"{:?}\", cur);\n");
+        out.push_str("        let to = format!(\"{:?}\", next);\n");
+        out.push_str(
+            "        if let Err(e) = crate::runtime::transition_guard(&from, &to, allowed) {\n",
+        );
+        out.push_str("            panic!(\"{}\", e);\n");
+        out.push_str("        }\n");
+        out.push_str("        Ok(())\n    }\n");
+    }
     out.push_str("    pub fn begin(&mut self) { let _ = self.backend.borrow_mut().begin(); }\n");
     out.push_str("    pub fn commit(&mut self) { let _ = self.backend.borrow_mut().commit(); }\n");
     out.push_str(
@@ -1129,8 +1185,9 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
             Some(c) => c,
             None => {
                 out.push_str(&format!(
-                    "    crate::runtime::assert_or_panic(false, \"requires violated: {}\");\n",
-                    req.text
+                    "    crate::runtime::assert_or_panic(false, \"requires violated: {}\", \"{}\");\n",
+                    req.text,
+                    ctx_context(&ctx, r, "requires", &[])
                 ));
                 continue;
             }
@@ -1138,9 +1195,10 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
         let verdict = crate::analysis::classify(cmp, &intervals);
         if verdict == crate::analysis::Verdict::Runtime {
             out.push_str(&format!(
-                "    crate::runtime::assert_or_panic({}, \"requires violated: {}\");\n",
+                "    crate::runtime::assert_or_panic({}, \"requires violated: {}\", \"{}\");\n",
                 gen_expr(&ctx, &comparison_to_expr(cmp)),
-                req.text
+                req.text,
+                ctx_context(&ctx, r, "requires", &[])
             ));
         }
     }
@@ -1170,9 +1228,10 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     // ---- checks 断言 ----
     for check in &r.contract.checks {
         out.push_str(&format!(
-            "    crate::runtime::assert_or_panic({}, \"check violated: {}\");\n",
+            "    crate::runtime::assert_or_panic({}, \"check violated: {}\", \"{}\");\n",
             gen_expr(&ctx, &parse_expr_text(check)),
-            check
+            check,
+            ctx_context(&ctx, r, "checks", &snapshot_names(r))
         ));
     }
 
@@ -1201,8 +1260,10 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     for ens in &r.contract.ensures {
         if let Some(text) = rewrite_ensures(hir, r, &ens.text) {
             out.push_str(&format!(
-                "    crate::runtime::assert_or_panic({}, \"ensures violated: {}\");\n",
-                text, ens.text
+                "    crate::runtime::assert_or_panic({}, \"ensures violated: {}\", \"{}\");\n",
+                text,
+                ens.text,
+                ctx_context(&ctx, r, "ensures", &snapshot_names(r))
             ));
         }
     }

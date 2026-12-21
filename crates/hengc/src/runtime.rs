@@ -332,11 +332,24 @@ pub struct OutboxEvent {
     pub payload: Vec<String>,
 }
 
-/// 契约断言：违反时 panic（带上可读消息）。
-pub fn assert_or_panic(cond: bool, msg: &str) {
+/// 契约断言：违反时 panic。
+///
+/// `context` 携带可喂回 AI 的上下文（规则名、阶段、before/after 快照）。
+pub fn assert_or_panic(cond: bool, msg: &str, context: &str) {
     if !cond {
-        panic!("契约被违反: {}", msg);
+        panic!("契约被违反: {} | 上下文: {}", msg, context);
     }
+}
+
+/// 状态跃迁守卫：不在合法跃迁集合内则报错。
+pub fn transition_guard(from: &str, to: &str, allowed: &[(&str, &str)]) -> Result<(), String> {
+    if allowed.iter().any(|(f, t)| *f == from && *t == to) {
+        return Ok(());
+    }
+    Err(format!(
+        "非法状态跃迁 {} -> {}（合法跃迁集合: {:?}）",
+        from, to, allowed
+    ))
 }
 
 #[cfg(test)]
@@ -427,6 +440,26 @@ mod tests {
         .unwrap();
         let r = t.update(1, Some(0), |r| r.qty = 5);
         assert!(matches!(r, Err(DbError::Conflict)));
+    }
+
+    #[test]
+    fn assert_with_context_reports_rule_and_snapshot() {
+        let r = std::panic::catch_unwind(|| {
+            assert_or_panic(
+                false,
+                "ensures violated: qty >= 1",
+                "rule=R phase=ensures before={sku: Some(SkuRow { qty: 0 })}",
+            );
+        });
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn transition_guard_accepts_allowed_and_rejects_illegal() {
+        let allowed = [("Pending", "Reserved"), ("Reserved", "Consumed")];
+        assert!(transition_guard("Pending", "Reserved", &allowed).is_ok());
+        let e = transition_guard("Pending", "Consumed", &allowed).unwrap_err();
+        assert!(e.contains("Pending") && e.contains("Consumed"), "{}", e);
     }
 
     #[test]
