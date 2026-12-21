@@ -1,12 +1,13 @@
 //! 事务安全检查：E301。
 
 use crate::ast::ProgramAst;
+use crate::checks::extract;
 use crate::diagnostic::{codes, Diagnostic};
 
 /// 检查 `transaction` 块内是否直接 `return`、是否缺少 `on_abort`。
 pub fn check_transactions(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
     for rule in &ast.rules {
-        for tx in &rule.transactions {
+        for tx in &extract::collect_transactions(&rule.impl_body) {
             if tx.has_direct_return {
                 diags.push(Diagnostic::error(
                     codes::E301_UNSAFE_TRANSACTION_EXIT,

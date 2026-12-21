@@ -77,10 +77,6 @@ pub struct RuleDecl {
     pub context_bindings: Vec<ContextBinding>,
     pub contract: Option<ContractDecl>,
     pub effects: Vec<EffectDecl>,
-    pub transitions: Vec<TransitionCall>,
-    pub db_writes: Vec<DbWriteCall>,
-    pub outbox_calls: Vec<OutboxEnqueueCall>,
-    pub transactions: Vec<TransactionBlock>,
 }
 
 #[derive(Debug, Clone)]

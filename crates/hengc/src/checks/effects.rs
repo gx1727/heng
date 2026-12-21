@@ -1,12 +1,14 @@
 //! effects 白名单检查：E201 未声明的副作用、E202 写范围超限。
 
 use crate::ast::ProgramAst;
+use crate::checks::extract;
 use crate::diagnostic::{codes, Diagnostic};
 
 /// 检查 impl 中的写调用与 outbox 调用是否在 `effects` 中声明。
 pub fn check_effects(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
     for rule in &ast.rules {
-        for wr in &rule.db_writes {
+        let db_calls = extract::collect_db_calls(&rule.impl_body);
+        for wr in &db_calls {
             let expected = format!("db.{}", wr.entity);
             // 写调用必须声明 write(...)，只读调用必须声明 read(...)。
             let required_kind = if wr.is_write { "write" } else { "read" };
@@ -42,7 +44,7 @@ pub fn check_effects(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
                 ));
             }
         }
-        for ob in &rule.outbox_calls {
+        for ob in &extract::collect_outbox_calls(&rule.impl_body) {
             let declared = rule.effects.iter().any(|e| {
                 e.kind == "emit"
                     && (e.target == format!("event.{}", ob.event_name) || e.target == ob.event_name)

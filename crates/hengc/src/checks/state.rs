@@ -1,6 +1,7 @@
 //! 状态机检查：E101 非法跃迁、W102 缺并发守卫。
 
 use crate::ast::ProgramAst;
+use crate::checks::extract;
 use crate::diagnostic::{codes, Diagnostic};
 
 /// 判定一个跃迁目标是否合法。
@@ -31,7 +32,7 @@ pub fn check_state(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
         .collect();
 
     for rule in &ast.rules {
-        for tr in &rule.transitions {
+        for tr in &extract::collect_transition_calls(&rule.impl_body) {
             if !allowed_targets.is_empty() && !is_valid_transition_target(ast, &tr.target_state) {
                 diags.push(Diagnostic::error(
                     codes::E101_INVALID_TRANSITION,

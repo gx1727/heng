@@ -7,6 +7,7 @@
 //! - 失败路径（`result.is_err()`）若未保持 `*_before` 快照 → E401。
 
 use crate::ast::{ProgramAst, RuleDecl};
+use crate::checks::extract;
 use crate::diagnostic::{codes, Diagnostic};
 
 /// 方法名是否属于写/初始化类操作（出现在 `context` 中即为副作用）。
@@ -37,7 +38,7 @@ fn before_entities(rule: &RuleDecl) -> Vec<(String, String)> {
 
 /// 收集 rule 中所有写调用涉及的实体。
 fn written_entities(rule: &RuleDecl) -> Vec<String> {
-    rule.db_writes
+    extract::collect_db_calls(&rule.impl_body)
         .iter()
         .filter(|w| w.is_write)
         .map(|w| w.entity.clone())
@@ -114,8 +115,8 @@ pub fn check_contract(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
                     }
                     // after 字段必须能被写调用的参数合成
                     if let Some(field) = &ar.field {
-                        let writable_fields: Vec<&str> = rule
-                            .db_writes
+                        let db_calls = extract::collect_db_calls(&rule.impl_body);
+                        let writable_fields: Vec<&str> = db_calls
                             .iter()
                             .filter(|w| w.is_write && w.entity == entity)
                             .flat_map(|w| w.args.iter().map(|(n, _)| n.as_str()))

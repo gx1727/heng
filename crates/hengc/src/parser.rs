@@ -449,10 +449,6 @@ impl Parser {
             context_bindings: Vec::new(),
             contract: None,
             effects: Vec::new(),
-            transitions: Vec::new(),
-            db_writes: Vec::new(),
-            outbox_calls: Vec::new(),
-            transactions: Vec::new(),
         };
 
         let mut sub = Parser::new(body);
@@ -515,10 +511,7 @@ impl Parser {
                                 }
                             }
                             if let Some(b) = sub.collect_brace_block() {
-                                // 新：解析为语句序列（M2-1）。
-                                rule.impl_body = sub.parse_stmt_list(b.clone());
-                                // 旧：token 扫描结果暂时保留，Task 5 统一迁移到 AST。
-                                scan_impl_block(&b, &mut rule);
+                                rule.impl_body = sub.parse_stmt_list(b);
                             }
                         }
                         _ => {
@@ -1677,415 +1670,6 @@ fn split_named_arg(tokens: &[Token]) -> (String, String) {
 }
 
 /// 扫描 `impl` 块，抽取写调用、outbox 调用、状态跃迁与事务块。
-fn scan_impl_block(tokens: &[Token], rule: &mut RuleDecl) {
-    let mut i = 0usize;
-    let n = tokens.len();
-    while i < n {
-        // `transaction { ... }`
-        if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "transaction")
-            && matches!(&tokens[i + 1].kind, TokenKind::LBrace)
-        {
-            let line = tokens[i].line;
-            let mut j = i + 1;
-            let mut depth = 0i32;
-            let mut body: Vec<Token> = Vec::new();
-            while j < n {
-                match &tokens[j].kind {
-                    TokenKind::LBrace => {
-                        depth += 1;
-                        if depth == 1 {
-                            j += 1;
-                            continue;
-                        }
-                        body.push(tokens[j].clone());
-                    }
-                    TokenKind::RBrace => {
-                        depth -= 1;
-                        if depth == 0 {
-                            j += 1;
-                            break;
-                        }
-                        body.push(tokens[j].clone());
-                    }
-                    TokenKind::Eof => break,
-                    _ => body.push(tokens[j].clone()),
-                }
-                j += 1;
-            }
-            let has_direct_return = contains_direct_return(&body);
-            // `on_abort(...) { ... }`
-            let has_on_abort =
-                j < n && matches!(&tokens[j].kind, TokenKind::Ident(s) if s == "on_abort");
-            rule.transactions.push(TransactionBlock {
-                has_direct_return,
-                has_on_abort,
-                line,
-            });
-            // 事务块内部的写调用与 outbox 调用同样需要被检查。
-            scan_impl_block(&body, rule);
-            i = j;
-            continue;
-        }
-
-        // `db.<Entity>.<method>(args)`
-        if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "db")
-            && matches!(&tokens[i + 1].kind, TokenKind::Dot)
-        {
-            if let Some((entity, method, args, next)) = parse_db_call(&tokens[i..]) {
-                rule.db_writes.push(DbWriteCall {
-                    entity,
-                    method: method.clone(),
-                    args,
-                    is_write: is_write_method(&method),
-                    line: tokens[i].line,
-                });
-                i += next;
-                continue;
-            }
-        }
-
-        // `outbox.enqueue(event.<Name>(...))`
-        if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "outbox")
-            && matches!(&tokens[i + 1].kind, TokenKind::Dot)
-            && matches!(&tokens[i + 2].kind, TokenKind::Ident(ref s) if s == "enqueue")
-        {
-            if let Some((event_name, next)) = parse_outbox_call(&tokens[i..]) {
-                rule.outbox_calls.push(OutboxEnqueueCall {
-                    event_name,
-                    line: tokens[i].line,
-                });
-                i += next;
-                continue;
-            }
-        }
-
-        // `transition(<expr>, <Target>, ...)`
-        if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "transition")
-            && matches!(&tokens[i + 1].kind, TokenKind::LParen)
-        {
-            if let Some((target_state, has_guard, next)) = parse_transition_call(&tokens[i..]) {
-                rule.transitions.push(TransitionCall {
-                    target_state,
-                    has_concurrency_guard: has_guard,
-                    line: tokens[i].line,
-                });
-                i += next;
-                continue;
-            }
-        }
-
-        i += 1;
-    }
-}
-
-/// 判断一个区块内是否存在**直接**的 `return`。
-///
-/// 需要排除两类不属于当前事务块的 `return`：
-/// - 闭包体（`|x| { return x; }`）中的 `return` 属于闭包，不属于事务；
-/// - 嵌套 `transaction` 块（含其 `on_abort` 处理器）中的 `return` 属于内层事务。
-fn contains_direct_return(tokens: &[Token]) -> bool {
-    let n = tokens.len();
-    let mut i = 0usize;
-    while i < n {
-        match &tokens[i].kind {
-            TokenKind::Ident(s) if s == "return" => return true,
-            TokenKind::Ident(s) if s == "transaction" => {
-                // 跳过整个嵌套事务块及其 on_abort 处理器。
-                i = skip_nested_transaction(tokens, i);
-                continue;
-            }
-            TokenKind::Bar => {
-                // 闭包：`|params| { ... }`——跳过闭包体。
-                let mut j = i + 1;
-                while j < n && !matches!(tokens[j].kind, TokenKind::Bar) {
-                    j += 1;
-                }
-                if j < n {
-                    j += 1;
-                    if j < n && matches!(tokens[j].kind, TokenKind::LBrace) {
-                        i = skip_brace_block(tokens, j);
-                        continue;
-                    }
-                    i = j;
-                    continue;
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    false
-}
-
-/// 从 `transaction` 关键字处开始，跳过整个嵌套事务块及其 `on_abort` 处理器，
-/// 返回跳过后的 token 下标。
-fn skip_nested_transaction(tokens: &[Token], start: usize) -> usize {
-    let n = tokens.len();
-    let mut i = start + 1;
-    if i < n && matches!(tokens[i].kind, TokenKind::LBrace) {
-        i = skip_brace_block(tokens, i);
-    }
-    // `on_abort(...) { ... }`
-    if i < n && matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "on_abort") {
-        i += 1;
-        if i < n && matches!(tokens[i].kind, TokenKind::LParen) {
-            i = skip_paren_block(tokens, i);
-        }
-        if i < n && matches!(tokens[i].kind, TokenKind::LBrace) {
-            i = skip_brace_block(tokens, i);
-        }
-    }
-    i
-}
-
-/// 跳过 `{ ... }` 块（含这对大括号），返回块后第一个 token 的下标。
-fn skip_brace_block(tokens: &[Token], start: usize) -> usize {
-    let n = tokens.len();
-    let mut i = start;
-    let mut depth = 0i32;
-    while i < n {
-        match &tokens[i].kind {
-            TokenKind::LBrace => depth += 1,
-            TokenKind::RBrace => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    return i;
-                }
-                continue;
-            }
-            TokenKind::Eof => return i,
-            _ => {}
-        }
-        i += 1;
-    }
-    i
-}
-
-/// 跳过 `( ... )` 块（含这对括号），返回块后第一个 token 的下标。
-fn skip_paren_block(tokens: &[Token], start: usize) -> usize {
-    let n = tokens.len();
-    let mut i = start;
-    let mut depth = 0i32;
-    while i < n {
-        match &tokens[i].kind {
-            TokenKind::LParen => depth += 1,
-            TokenKind::RParen => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    return i;
-                }
-                continue;
-            }
-            TokenKind::Eof => return i,
-            _ => {}
-        }
-        i += 1;
-    }
-    i
-}
-
-/// 方法名是否属于写操作。用于区分 `db.X.get(...)`（读）与 `db.X.set_*(...)`（写）。
-fn is_write_method(method: &str) -> bool {
-    method.starts_with("set_")
-        || method.starts_with("insert")
-        || method.starts_with("update")
-        || method.starts_with("delete")
-        || method.ends_with("_all")
-        || method.ends_with("_many")
-        || method == "upsert"
-        || method == "get_or_init"
-        || method == "increment"
-        || method == "decrement"
-}
-
-/// 解析 `db.<Entity>.<method>(k: v, ...)`，返回 (entity, method, args, 消费的 token 数)。
-/// `db` 调用的解析结果：实体名、方法名、具名参数、消耗的 token 数。
-type DbCallParse = (String, String, Vec<(String, String)>, usize);
-
-fn parse_db_call(tokens: &[Token]) -> Option<DbCallParse> {
-    // tokens[0] = `db`, [1] = `.`, [2] = entity, [3] = `.`, [4] = method, [5] = `(`
-    let entity = match &tokens.get(2)?.kind {
-        TokenKind::Ident(s) => s.clone(),
-        _ => return None,
-    };
-    if !matches!(&tokens.get(3)?.kind, TokenKind::Dot) {
-        return None;
-    }
-    let method = match &tokens.get(4)?.kind {
-        TokenKind::Ident(s) => s.clone(),
-        _ => return None,
-    };
-    if !matches!(&tokens.get(5)?.kind, TokenKind::LParen) {
-        return None;
-    }
-    let mut i = 6usize;
-    let mut depth = 1i32;
-    let mut args: Vec<(String, String)> = Vec::new();
-    let mut cur_key = String::new();
-    let mut cur_value = String::new();
-    let mut has_key = false;
-    while i < tokens.len() {
-        match &tokens[i].kind {
-            TokenKind::Eof => break,
-            TokenKind::LParen => {
-                depth += 1;
-                cur_value.push('(');
-                i += 1;
-            }
-            TokenKind::RParen => {
-                depth -= 1;
-                if depth == 0 {
-                    if has_key {
-                        args.push((cur_key.clone(), cur_value.trim().to_string()));
-                    }
-                    i += 1;
-                    break;
-                }
-                cur_value.push(')');
-                i += 1;
-            }
-            TokenKind::Comma => {
-                if has_key {
-                    args.push((cur_key.clone(), cur_value.trim().to_string()));
-                }
-                cur_key.clear();
-                cur_value.clear();
-                has_key = false;
-                i += 1;
-            }
-            TokenKind::Colon => {
-                has_key = true;
-                i += 1;
-            }
-            TokenKind::Ident(s) => {
-                let s = s.clone();
-                if !has_key {
-                    cur_key = s;
-                } else {
-                    if !cur_value.is_empty() {
-                        cur_value.push(' ');
-                    }
-                    cur_value.push_str(&s);
-                }
-                i += 1;
-            }
-            TokenKind::NumberLit(s) => {
-                let s = s.clone();
-                if !cur_value.is_empty() {
-                    cur_value.push(' ');
-                }
-                cur_value.push_str(&s);
-                i += 1;
-            }
-            TokenKind::Dot => {
-                if !cur_value.is_empty() {
-                    cur_value.push('.');
-                } else if !has_key {
-                    cur_key.push('.');
-                }
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    Some((entity, method, args, i))
-}
-
-/// 解析 `outbox.enqueue(event.<Name>(...))`，返回 (事件名, 消费的 token 数)。
-fn parse_outbox_call(tokens: &[Token]) -> Option<(String, usize)> {
-    // [0]=outbox [1]=. [2]=enqueue [3]=( [4]=event [5]=. [6]=Name
-    if !matches!(&tokens.get(3)?.kind, TokenKind::LParen) {
-        return None;
-    }
-    if !matches!(&tokens.get(4)?.kind, TokenKind::Ident(ref s) if s == "event") {
-        return None;
-    }
-    let name = match &tokens.get(6)?.kind {
-        TokenKind::Ident(s) => s.clone(),
-        _ => return None,
-    };
-    // 消费到配对的右括号
-    let mut i = 3usize;
-    let mut depth = 0i32;
-    while i < tokens.len() {
-        match &tokens[i].kind {
-            TokenKind::LParen => {
-                depth += 1;
-                i += 1;
-            }
-            TokenKind::RParen => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            TokenKind::Eof => break,
-            _ => i += 1,
-        }
-    }
-    Some((name, i))
-}
-
-/// 解析 `transition(<expr>, <Target>[, guard...])`，返回 (目标状态, 是否有并发守卫, 消费的 token 数)。
-fn parse_transition_call(tokens: &[Token]) -> Option<(String, bool, usize)> {
-    // [0]=transition [1]=( [2]=expr [3]=, [4]=Target
-    let mut i = 2usize;
-    let mut depth = 1i32;
-    let mut arg_index = 0usize;
-    let mut target_state = String::new();
-    let mut has_guard = false;
-    while i < tokens.len() {
-        match &tokens[i].kind {
-            TokenKind::Eof => break,
-            TokenKind::LParen => {
-                depth += 1;
-                i += 1;
-            }
-            TokenKind::RParen => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            TokenKind::Comma => {
-                if depth == 1 {
-                    arg_index += 1;
-                }
-                i += 1;
-            }
-            TokenKind::Ident(s) => {
-                let s = s.clone();
-                if depth == 1 && arg_index == 1 {
-                    target_state.push_str(&s);
-                } else if depth == 1 && arg_index >= 2 {
-                    // 守卫参数：`expected_version: x` 或 `when: cond`
-                    if s == "expected_version" || s == "when" {
-                        has_guard = true;
-                    }
-                }
-                i += 1;
-            }
-            TokenKind::Dot => {
-                if depth == 1 && arg_index == 1 {
-                    target_state.push('.');
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    if target_state.is_empty() {
-        return None;
-    }
-    Some((target_state, has_guard, i))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2242,21 +1826,26 @@ mod tests {
         assert_eq!(r.effects[1].max_rows, Some(1));
         assert!(r.effects[1].versioned);
         assert_eq!(r.effects[2].kind, "emit");
-        assert_eq!(r.db_writes.len(), 1);
-        assert_eq!(r.db_writes[0].entity, "Sku");
-        assert_eq!(r.db_writes[0].method, "set_available");
-        assert!(r.db_writes[0]
+        // 实现细节改为从 AST 抽取（语义等价）。
+        let db_calls = crate::checks::extract::collect_db_calls(&r.impl_body);
+        assert_eq!(db_calls.len(), 1);
+        assert_eq!(db_calls[0].entity, "Sku");
+        assert_eq!(db_calls[0].method, "set_available");
+        assert!(db_calls[0]
             .args
             .iter()
             .any(|(n, v)| n == "available_qty" && v == "next_qty"));
-        assert_eq!(r.outbox_calls.len(), 1);
-        assert_eq!(r.outbox_calls[0].event_name, "StockReserved");
-        assert_eq!(r.transactions.len(), 1);
-        assert!(r.transactions[0].has_on_abort);
-        assert!(!r.transactions[0].has_direct_return);
-        assert_eq!(r.transitions.len(), 1);
-        assert_eq!(r.transitions[0].target_state, "ReservationStatus.Reserved");
-        assert!(r.transitions[0].has_concurrency_guard);
+        let outbox_calls = crate::checks::extract::collect_outbox_calls(&r.impl_body);
+        assert_eq!(outbox_calls.len(), 1);
+        assert_eq!(outbox_calls[0].event_name, "StockReserved");
+        let transactions = crate::checks::extract::collect_transactions(&r.impl_body);
+        assert_eq!(transactions.len(), 1);
+        assert!(transactions[0].has_on_abort);
+        assert!(!transactions[0].has_direct_return);
+        let transitions = crate::checks::extract::collect_transition_calls(&r.impl_body);
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(transitions[0].target_state, "ReservationStatus.Reserved");
+        assert!(transitions[0].has_concurrency_guard);
     }
 
     #[test]
@@ -2272,7 +1861,8 @@ mod tests {
         }
         "#;
         let ast = parse(src);
-        let tx = &ast.rules[0].transactions[0];
+        let txs = crate::checks::extract::collect_transactions(&ast.rules[0].impl_body);
+        let tx = &txs[0];
         assert!(tx.has_direct_return);
         assert!(tx.has_on_abort);
     }
@@ -2307,9 +1897,10 @@ mod regression_tests {
         }
         "#;
         let ast = parse(src);
-        assert_eq!(ast.rules[0].transactions.len(), 1);
+        let txs = crate::checks::extract::collect_transactions(&ast.rules[0].impl_body);
+        assert_eq!(txs.len(), 1);
         assert!(
-            !ast.rules[0].transactions[0].has_direct_return,
+            !txs[0].has_direct_return,
             "闭包内的 return 不应算作事务的直接 return"
         );
     }
@@ -2328,7 +1919,7 @@ mod regression_tests {
         }
         "#;
         let ast = parse(src);
-        let txs = &ast.rules[0].transactions;
+        let txs = crate::checks::extract::collect_transactions(&ast.rules[0].impl_body);
         assert_eq!(txs.len(), 2);
         assert!(!txs[0].has_direct_return, "外层事务不应被内层污染");
         assert!(txs[0].has_on_abort);

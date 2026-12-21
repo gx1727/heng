@@ -2,6 +2,7 @@
 
 pub mod contract;
 pub mod effects;
+pub mod extract;
 pub mod idempotency;
 pub mod requires;
 pub mod state;
