@@ -5,6 +5,7 @@
 
 use std::fmt::Write;
 
+use crate::expr::{Arg, BinOp, Expr, MatchBody, OrHandler, Pattern, Stmt, UnOp};
 use crate::hir::{HirProgram, HirTypeKind};
 
 /// schema 实体对应的 Rust 结构体名（加 `Row` 后缀避免与 ID 类型重名）。
@@ -140,6 +141,246 @@ pub fn generate_types(hir: &HirProgram) -> String {
         out.push_str("}\n\n");
     }
 
+    out
+}
+
+/// 生成上下文。
+pub struct CodegenCtx<'a> {
+    pub hir: &'a HirProgram,
+    pub rule_name: String,
+}
+
+/// 路径 → Rust 路径（`A.B` → `A::B`）。
+pub fn rust_path(segments: &[String]) -> String {
+    segments.join("::")
+}
+
+/// 二元运算符文本。
+pub fn binop_text(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        BinOp::Eq => "==",
+        BinOp::Ne => "!=",
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        BinOp::Gt => ">",
+        BinOp::Ge => ">=",
+        BinOp::And => "&&",
+        BinOp::Or => "||",
+    }
+}
+
+/// 一元运算符文本。
+pub fn unop_text(op: UnOp) -> &'static str {
+    match op {
+        UnOp::Neg => "-",
+        UnOp::Not => "!",
+    }
+}
+
+/// 表达式是否是 `db.<Entity>.<op>(...)` 形态。
+pub fn is_db_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::MethodCall { receiver, .. }
+        if matches!(&**receiver, Expr::Field { base, .. } if matches!(&**base, Expr::Ident(r) if r == "db")))
+}
+
+/// 生成 Rust 表达式文本。
+pub fn gen_expr(ctx: &CodegenCtx, expr: &Expr) -> String {
+    match expr {
+        Expr::IntLiteral(n) => n.to_string(),
+        Expr::StringLiteral(s) => format!("{:?}", s),
+        Expr::BoolLiteral(b) => b.to_string(),
+        Expr::Ident(s) => s.clone(),
+        Expr::Path { segments } => rust_path(segments),
+        Expr::Field { base, name } => format!("{}.{}", gen_expr(ctx, base), name),
+        Expr::Call { callee, args } => {
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| match x {
+                    Arg::Positional(e) => gen_expr(ctx, e),
+                    Arg::Named { name, value } => {
+                        format!("{}: {}", name, gen_expr(ctx, value))
+                    }
+                })
+                .collect();
+            format!("{}({})", gen_expr(ctx, callee), a.join(", "))
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| match x {
+                    Arg::Positional(e) => gen_expr(ctx, e),
+                    Arg::Named { name, value } => {
+                        format!("{}: {}", name, gen_expr(ctx, value))
+                    }
+                })
+                .collect();
+            format!("{}.{}({})", gen_expr(ctx, receiver), method, a.join(", "))
+        }
+        Expr::Binary { op, lhs, rhs } => format!(
+            "{} {} {}",
+            gen_expr(ctx, lhs),
+            binop_text(*op),
+            gen_expr(ctx, rhs)
+        ),
+        Expr::Unary { op, operand } => {
+            format!("{}{}", unop_text(*op), gen_expr(ctx, operand))
+        }
+        Expr::Match { scrutinee, arms } => {
+            let mut out = format!("match {} {{", gen_expr(ctx, scrutinee));
+            for arm in arms {
+                let body = match &arm.body {
+                    MatchBody::Expr(e) => gen_expr(ctx, e),
+                    MatchBody::Stmt(s) => gen_stmt(ctx, s, 2).trim_end().to_string(),
+                };
+                out.push_str(&format!(
+                    "\n        {} => {},",
+                    gen_pattern(&arm.pattern),
+                    body
+                ));
+            }
+            out.push_str("\n    }");
+            out
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let mut out = format!("if {} {{", gen_expr(ctx, cond));
+            out.push_str(&gen_block(ctx, block_stmts(then_branch), 2));
+            out.push_str("\n    }");
+            if let Some(e) = else_branch {
+                out.push_str(&format!(
+                    " else {{ {} }}",
+                    gen_block(ctx, block_stmts(e), 2)
+                ));
+            }
+            out
+        }
+        Expr::Block { stmts } => format!("{{ {} }}", gen_block(ctx, stmts, 2)),
+        Expr::Or { expr, handler } => gen_or(ctx, expr, handler),
+    }
+}
+
+/// 生成 `or` 处理。
+///
+/// v0.1 的近似规则：db 调用返回 `Result`，其余表达式按 `Option` 处理。
+/// 完整判定需要类型检查（v0.2）。
+fn gen_or(ctx: &CodegenCtx, expr: &Expr, handler: &OrHandler) -> String {
+    let inner = gen_expr(ctx, expr);
+    let is_result = is_db_call(expr);
+    match handler {
+        OrHandler::Raise { error } => {
+            let e = gen_expr(ctx, error);
+            if is_result {
+                format!("{}.map_err(|_| {})?", inner, e)
+            } else {
+                format!("{}.ok_or({})?", inner, e)
+            }
+        }
+        OrHandler::Block(b) => {
+            let body = gen_block(ctx, &b.stmts, 2);
+            if is_result {
+                format!("match {} {{ Ok(v) => v, Err(_) => {{ {} }} }}", inner, body)
+            } else {
+                format!("match {} {{ Some(v) => v, None => {{ {} }} }}", inner, body)
+            }
+        }
+    }
+}
+
+/// 生成模式文本。
+pub fn gen_pattern(p: &Pattern) -> String {
+    match p {
+        Pattern::Wildcard => "_".to_string(),
+        Pattern::Binding(name) => name.clone(),
+        Pattern::IntLiteral(n) => n.to_string(),
+        Pattern::Variant { path, binding } => match binding {
+            Some(b) => format!("{}({})", rust_path(path), b),
+            None => rust_path(path),
+        },
+    }
+}
+
+/// 取出 `Expr::Block` 的语句序列。
+fn block_stmts(e: &Expr) -> &[Stmt] {
+    match e {
+        Expr::Block { stmts } => stmts,
+        _ => &[],
+    }
+}
+
+/// 生成 Rust 语句文本（以换行结尾）。
+pub fn gen_stmt(ctx: &CodegenCtx, stmt: &Stmt, indent: usize) -> String {
+    let pad = "    ".repeat(indent);
+    match stmt {
+        Stmt::Let { name, ty, init, .. } => match ty {
+            Some(t) => format!(
+                "{}let {}: {} = {};\n",
+                pad,
+                name,
+                rust_type_name(ctx.hir, t),
+                gen_expr(ctx, init)
+            ),
+            None => format!("{}let {} = {};\n", pad, name, gen_expr(ctx, init)),
+        },
+        Stmt::Expr { expr, .. } => format!("{}{};\n", pad, gen_expr(ctx, expr)),
+        Stmt::Return { value, .. } => match value {
+            Some(v) => format!("{}return {};\n", pad, gen_expr(ctx, v)),
+            None => format!("{}return;\n", pad),
+        },
+        Stmt::Raise { error, .. } => {
+            format!("{}return Err({});\n", pad, gen_expr(ctx, error))
+        }
+        Stmt::Transaction { body, on_abort, .. } => {
+            gen_transaction(ctx, body, on_abort.as_ref(), indent)
+        }
+    }
+}
+
+/// 生成语句块。
+pub fn gen_block(ctx: &CodegenCtx, stmts: &[Stmt], indent: usize) -> String {
+    let mut out = String::new();
+    for s in stmts {
+        out.push_str(&gen_stmt(ctx, s, indent));
+    }
+    out
+}
+
+/// 生成事务块。
+///
+/// v0.1：事务体失败时回滚所有表，然后执行 `on_abort` 体。
+fn gen_transaction(
+    ctx: &CodegenCtx,
+    body: &[Stmt],
+    on_abort: Option<&crate::expr::Block>,
+    indent: usize,
+) -> String {
+    let pad = "    ".repeat(indent);
+    let mut out = String::new();
+    out.push_str(&format!("{}let tx_result: Result<(), ()> = (|| {{\n", pad));
+    out.push_str(&gen_block(ctx, body, indent + 2));
+    out.push_str(&format!("{}    Ok(())\n", pad));
+    out.push_str("})();\n");
+    out.push_str(&format!("{}match tx_result {{\n", pad));
+    out.push_str(&format!("{}    Ok(()) => {{ ctx.commit(); }}\n", pad));
+    out.push_str(&format!("{}    Err(e) => {{\n", pad));
+    out.push_str(&format!("{}        ctx.rollback();\n", pad));
+    if let Some(b) = on_abort {
+        out.push_str(&gen_block(ctx, &b.stmts, indent + 2));
+    }
+    out.push_str(&format!("{}        return Err(e.into());\n", pad));
+    out.push_str(&format!("{}    }}\n", pad));
+    out.push_str(&format!("{}}}\n", pad));
     out
 }
 
@@ -286,6 +527,52 @@ mod tests {
              schema { Res { status: ReservationStatus; kind: Kind; } }");
         assert!(code.contains("pub status: ReservationStatus,"), "{}", code);
         assert!(code.contains("pub kind: Kind,"), "{}", code);
+    }
+
+    #[test]
+    fn gen_expr_renders_paths_with_double_colon() {
+        let hir = build_hir(&Parser::new(Lexer::new("").tokenize()).parse_program());
+        let ctx = CodegenCtx {
+            hir: &hir,
+            rule_name: "R".to_string(),
+        };
+        let e = Expr::Path {
+            segments: vec!["ReservationStatus".into(), "Reserved".into()],
+        };
+        assert_eq!(gen_expr(&ctx, &e), "ReservationStatus::Reserved");
+    }
+
+    #[test]
+    fn gen_expr_renders_binary_and_call() {
+        let hir = build_hir(&Parser::new(Lexer::new("").tokenize()).parse_program());
+        let ctx = CodegenCtx {
+            hir: &hir,
+            rule_name: "R".to_string(),
+        };
+        let e = Expr::Binary {
+            op: crate::expr::BinOp::Ge,
+            lhs: Box::new(Expr::Ident("qty".into())),
+            rhs: Box::new(Expr::IntLiteral(1)),
+        };
+        assert_eq!(gen_expr(&ctx, &e), "qty >= 1");
+    }
+
+    #[test]
+    fn gen_stmt_renders_let_with_type() {
+        let hir =
+            build_hir(&Parser::new(Lexer::new("type StockQty = Int;").tokenize()).parse_program());
+        let ctx = CodegenCtx {
+            hir: &hir,
+            rule_name: "R".to_string(),
+        };
+        let s = Stmt::Let {
+            name: "next_qty".into(),
+            ty: Some("StockQty".into()),
+            init: Expr::IntLiteral(0),
+            line: 1,
+        };
+        let out = gen_stmt(&ctx, &s, 1);
+        assert!(out.contains("let next_qty: StockQty = 0;"), "{}", out);
     }
 
     #[test]
