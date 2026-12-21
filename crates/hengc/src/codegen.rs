@@ -671,14 +671,19 @@ fn gen_transaction(
     out.push_str(&format!("{}    Ok(()) => {{ ctx.commit(); }}\n", pad));
     out.push_str(&format!("{}    Err(e) => {{\n", pad));
     out.push_str(&format!("{}        ctx.rollback();\n", pad));
+    let mut abort_returns = false;
     if let Some(b) = on_abort {
         // 绑定 `on_abort(err)` 的参数名。
         if let Some(p) = on_abort_param {
             out.push_str(&format!("{}        let {} = e;\n", pad, p));
         }
         out.push_str(&gen_block(ctx, &b.stmts, indent + 2));
+        abort_returns = matches!(b.stmts.last(), Some(Stmt::Return { .. }));
     }
-    out.push_str(&format!("{}        return Err(e.into());\n", pad));
+    // on_abort 已经返回时不再追加（避免生成不可达语句）。
+    if !abort_returns {
+        out.push_str(&format!("{}        return Err(e.into());\n", pad));
+    }
     out.push_str(&format!("{}    }}\n", pad));
     out.push_str(&format!("{}}}\n", pad));
     out
