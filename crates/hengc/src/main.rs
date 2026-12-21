@@ -33,6 +33,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     idx += 1;
     let mut format = Format::Text;
     let mut out_dir: Option<String> = None;
+    let mut db_mode: Option<String> = None;
     while idx < args.len() && args[idx].starts_with("--") {
         match args[idx].as_str() {
             "--format" => {
@@ -53,6 +54,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 out_dir = Some(v.clone());
                 idx += 1;
             }
+            "--db" => {
+                idx += 1;
+                let v = args.get(idx).ok_or_else(|| "--db 需要取值".to_string())?;
+                db_mode = Some(v.clone());
+                idx += 1;
+            }
             other => return Err(format!("未知选项 '{}'", other)),
         }
     }
@@ -63,7 +70,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "contract" => run_contract(&paths, format),
         "build" => {
             let dir = out_dir.unwrap_or_else(|| DEFAULT_OUT_DIR.to_string());
-            run_build(&paths, Path::new(&dir))
+            let mode = db_mode.unwrap_or_else(|| "memory".to_string());
+            if mode != "memory" && mode != "sqlite" {
+                return Err(format!("未知存储后端 '{}'（支持 memory / sqlite）", mode));
+            }
+            run_build(&paths, Path::new(&dir), &mode)
         }
         other => Err(format!(
             "未知子命令 '{}'，仅支持 check、contract 与 build",
@@ -233,19 +244,28 @@ version = "0.1.0"
 edition = "2021"
 "#;
 
-const PROJECT_MAIN_RS: &str = r#"#![allow(dead_code, unused_variables, unused_mut)]
+const PROJECT_CARGO_TOML_SQLITE: &str = r#"[package]
+name = "heng_app"
+version = "0.1.0"
+edition = "2021"
 
-mod app;
-mod runtime;
-
-fn main() {
-    app::print_api();
-    app::run_demo();
-}
+[dependencies]
+rusqlite = { version = "0.40", features = ["bundled"] }
 "#;
 
+fn project_main_rs(db_mode: &str) -> String {
+    let mut out = String::from(
+        "#![allow(dead_code, unused_variables, unused_mut)]\n\nmod app;\nmod runtime;\n",
+    );
+    if db_mode == "sqlite" {
+        out.push_str("mod runtime_sqlite;\n");
+    }
+    out.push_str("\nfn main() {\n    app::print_api();\n    app::run_demo();\n}\n");
+    out
+}
+
 /// `hengc build`：生成 cargo 项目并编译，产出原生可执行文件。
-fn run_build(paths: &[String], out_dir: &Path) -> Result<ExitCode, String> {
+fn run_build(paths: &[String], out_dir: &Path, db_mode: &str) -> Result<ExitCode, String> {
     let programs = load_programs(paths)?;
     let mut hir = hengc::hir::HirProgram::default();
     for ast in &programs {
@@ -259,11 +279,18 @@ fn run_build(paths: &[String], out_dir: &Path) -> Result<ExitCode, String> {
     let code = hengc::codegen::generate_types(&hir);
     let printer = hengc::codegen::generate_api_printer(&hir);
     let rules = hengc::codegen::generate_rules(&hir);
-    let entry = hengc::codegen::generate_entry(&hir);
+    let converters = hengc::codegen::generate_converters(&hir);
+    let schema_desc = hengc::codegen::generate_schema_desc(&hir);
+    let entry = hengc::codegen::generate_entry(&hir, db_mode);
 
     // 写出 cargo 项目（零外部依赖，因此 cargo build 完全离线可用）。
     std::fs::create_dir_all(out_dir.join("src")).map_err(|e| e.to_string())?;
-    std::fs::write(out_dir.join("Cargo.toml"), PROJECT_CARGO_TOML).map_err(|e| e.to_string())?;
+    let cargo_toml = if db_mode == "sqlite" {
+        PROJECT_CARGO_TOML_SQLITE
+    } else {
+        PROJECT_CARGO_TOML
+    };
+    std::fs::write(out_dir.join("Cargo.toml"), cargo_toml).map_err(|e| e.to_string())?;
     std::fs::write(
         out_dir.join("src/runtime.rs"),
         hengc::codegen::RUNTIME_SOURCE,
@@ -271,10 +298,14 @@ fn run_build(paths: &[String], out_dir: &Path) -> Result<ExitCode, String> {
     .map_err(|e| e.to_string())?;
     std::fs::write(
         out_dir.join("src/app.rs"),
-        format!("{}\n{}\n{}\n{}", code, printer, rules, entry),
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            code, converters, schema_desc, printer, rules, entry
+        ),
     )
     .map_err(|e| e.to_string())?;
-    std::fs::write(out_dir.join("src/main.rs"), PROJECT_MAIN_RS).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("src/main.rs"), project_main_rs(db_mode))
+        .map_err(|e| e.to_string())?;
 
     // 编译。
     let manifest = out_dir.join("Cargo.toml");

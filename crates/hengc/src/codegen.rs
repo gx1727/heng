@@ -689,6 +689,183 @@ fn gen_transaction(
     out
 }
 
+/// 值的种类：数值 / 文本 / 布尔。
+fn value_kind(hir: &HirProgram, ty: &str) -> &'static str {
+    let base = match ty.find('<') {
+        Some(i) => &ty[..i],
+        None => ty,
+    };
+    match base {
+        "String" | "Bytes" => "text",
+        "Bool" => "bool",
+        _ => {
+            if hir.states.iter().any(|s| s.name == base) || hir.enums.iter().any(|e| e.name == base)
+            {
+                // 枚举/状态用变体下标存储，可无损还原。
+                "variant"
+            } else {
+                "int"
+            }
+        }
+    }
+}
+
+/// 生成「实体字段 → Value」的表达式。
+fn to_value_expr(hir: &HirProgram, ty: &str, expr: &str) -> String {
+    match value_kind(hir, ty) {
+        "text" => format!("crate::runtime::Value::Text({}.to_string())", expr),
+        "bool" => format!("crate::runtime::Value::Bool({})", expr),
+        "variant" => {
+            let base = ty.split('<').next().unwrap_or(ty);
+            let variants: Vec<String> = hir
+                .states
+                .iter()
+                .find(|s| s.name == base)
+                .map(|s| s.variants.clone())
+                .or_else(|| {
+                    hir.enums
+                        .iter()
+                        .find(|e| e.name == base)
+                        .map(|e| e.variants.clone())
+                })
+                .unwrap_or_default();
+            let arms: Vec<String> = variants
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!("{}::{} => {}", base, v, i))
+                .collect();
+            if arms.is_empty() {
+                return "crate::runtime::Value::Int(0)".to_string();
+            }
+            format!(
+                "crate::runtime::Value::Int(match {} {{ {} }})",
+                expr,
+                arms.join(", ")
+            )
+        }
+        _ => {
+            let base = ty.split('<').next().unwrap_or(ty);
+            if let Some(t) = hir.types.iter().find(|t| t.name == base) {
+                if matches!(t.kind, HirTypeKind::Id { .. }) {
+                    return format!("crate::runtime::Value::Int(({}).get() as i64)", expr);
+                }
+            }
+            format!("crate::runtime::Value::Int({} as i64)", expr)
+        }
+    }
+}
+
+/// 生成「Value → 实体字段」的表达式。
+fn from_value_expr(hir: &HirProgram, ty: &str, expr: &str) -> String {
+    let base = ty.split('<').next().unwrap_or(ty);
+    match value_kind(hir, ty) {
+        "text" => format!("{}.as_text()", expr),
+        "bool" => format!("({} != 0)", expr),
+        "variant" => {
+            let variants: Vec<String> = hir
+                .states
+                .iter()
+                .find(|s| s.name == base)
+                .map(|s| s.variants.clone())
+                .or_else(|| {
+                    hir.enums
+                        .iter()
+                        .find(|e| e.name == base)
+                        .map(|e| e.variants.clone())
+                })
+                .unwrap_or_default();
+            let arms: Vec<String> = variants
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!("{} => {}::{}", i, base, v))
+                .collect();
+            let fallback = variants
+                .first()
+                .map(|v| format!("{}::{}", base, v))
+                .unwrap_or_else(|| "0".to_string());
+            format!(
+                "match {} {{ {}, _ => {} }}",
+                expr,
+                arms.join(", "),
+                fallback
+            )
+        }
+        _ => {
+            if let Some(t) = hir.types.iter().find(|t| t.name == base) {
+                if matches!(t.kind, HirTypeKind::Id { .. }) {
+                    return format!("{}::new({} as u64)", base, expr);
+                }
+            }
+            format!("{} as i64", expr)
+        }
+    }
+}
+
+/// 生成每个实体的行↔列转换器。
+pub fn generate_converters(hir: &HirProgram) -> String {
+    let mut out = String::new();
+    for s in &hir.schemas {
+        let row = schema_struct_name(&s.entity);
+        let _ = writeln!(out, "impl {} {{", row);
+        let _ = writeln!(
+            out,
+            "    pub fn to_values(&self) -> Vec<crate::runtime::Value> {{"
+        );
+        out.push_str("        vec![\n");
+        for f in &s.fields {
+            let _ = writeln!(
+                out,
+                "            {},",
+                to_value_expr(hir, &f.ty, &format!("self.{}", f.name))
+            );
+        }
+        out.push_str("        ]\n    }\n");
+        let _ = writeln!(
+            out,
+            "    pub fn from_values(v: &[crate::runtime::Value]) -> Self {{"
+        );
+        out.push_str("        Self {\n");
+        for (i, f) in s.fields.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "            {}: {},",
+                f.name,
+                from_value_expr(hir, &f.ty, &format!("v[{}].as_int()", i))
+            );
+        }
+        out.push_str("        }\n    }\n}\n\n");
+    }
+    out
+}
+
+/// 生成 schema 描述（表名、列名、版本列下标）。
+pub fn generate_schema_desc(hir: &HirProgram) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "pub fn schema() -> crate::runtime::Schema {\n    crate::runtime::Schema { tables: vec![\n",
+    );
+    for s in &hir.schemas {
+        let cols: Vec<String> = s
+            .fields
+            .iter()
+            .map(|f| format!("\"{}\".to_string()", f.name))
+            .collect();
+        let version_col = match s.fields.iter().position(|f| f.name == "version") {
+            Some(i) => format!("Some({})", i),
+            None => "None".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "            crate::runtime::TableSchema {{ name: \"{}\".into(), columns: vec![{}], version_col: {} }},",
+            s.entity,
+            cols.join(", "),
+            version_col
+        );
+    }
+    out.push_str("        ] }\n}\n");
+    out
+}
+
 /// 实体名 → 蛇形命名（`StockReservation` → `stock_reservation`）。
 pub fn snake(name: &str) -> String {
     let mut out = String::new();
@@ -727,8 +904,11 @@ pub fn pascal_case(name: &str) -> String {
 pub fn generate_rules(hir: &HirProgram) -> String {
     let mut out = String::new();
 
-    // ---- App：持有各实体的表 ----
+    // ---- App：持有后端与各实体的表 ----
     out.push_str("pub struct App {\n");
+    out.push_str(
+        "    pub backend: std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>,\n",
+    );
     for s in &hir.schemas {
         let _ = writeln!(
             out,
@@ -740,12 +920,16 @@ pub fn generate_rules(hir: &HirProgram) -> String {
     out.push_str("    pub outbox: Vec<crate::runtime::OutboxEvent>,\n");
     out.push_str("}\n\n");
 
-    out.push_str("impl Default for App {\n    fn default() -> Self {\n        App {\n");
+    out.push_str("impl App {\n    pub fn new(backend: std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>) -> Self {\n        App {\n");
+    out.push_str("            backend: std::rc::Rc::clone(&backend),\n");
     for s in &hir.schemas {
         let _ = writeln!(
             out,
-            "            {}: crate::runtime::Table::new(),",
-            snake(&s.entity)
+            "            {}: crate::runtime::Table::new(std::rc::Rc::clone(&backend), \"{}\", {}::to_values, {}::from_values),",
+            snake(&s.entity),
+            s.entity,
+            schema_struct_name(&s.entity),
+            schema_struct_name(&s.entity)
         );
     }
     out.push_str("            outbox: Vec::new(),\n        }\n    }\n}\n\n");
@@ -816,6 +1000,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     } else {
         let _ = writeln!(out, "pub struct {} {{", ctx_name);
     }
+    out.push_str("    backend: std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>,\n");
     for t in &tables {
         let _ = writeln!(
             out,
@@ -840,6 +1025,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
         let _ = writeln!(out, "    pub fn new(app: &mut App) -> Self {{");
     }
     let _ = writeln!(out, "        {} {{", ctx_name);
+    out.push_str("            backend: std::rc::Rc::clone(&app.backend),\n");
     for t in &tables {
         let _ = writeln!(out, "            {}: &mut app.{},", snake(t), snake(t));
     }
@@ -865,16 +1051,10 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     out.push_str(
         "    pub fn transition<T: PartialEq + Copy + std::fmt::Debug>(&mut self, cur: T, next: T, expected_version: Option<i64>) -> Result<(), ()> { let _ = (cur, next, expected_version); Ok(()) }\n",
     );
-    out.push_str("    pub fn commit(&mut self) {\n");
-    for t in &tables {
-        let _ = writeln!(out, "        self.{}.commit();", snake(t));
-    }
-    out.push_str("    }\n");
-    out.push_str("    pub fn rollback(&mut self) {\n");
-    for t in &tables {
-        let _ = writeln!(out, "        self.{}.rollback();", snake(t));
-    }
-    out.push_str("    }\n");
+    out.push_str("    pub fn commit(&mut self) { let _ = self.backend.borrow_mut().commit(); }\n");
+    out.push_str(
+        "    pub fn rollback(&mut self) { let _ = self.backend.borrow_mut().rollback(); }\n",
+    );
     out.push_str("}\n\n");
 
     // ---- 函数签名 ----
@@ -939,7 +1119,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
                 .unwrap_or_else(|| "0".to_string());
             let _ = writeln!(
                 out,
-                "    let {}: Option<{}> = ctx.{}().get({});",
+                "    let {}: Option<{}> = ctx.{}().get({}).ok().flatten();",
                 c.name,
                 schema_struct_name(entity),
                 snake(entity),
@@ -1130,6 +1310,9 @@ fn rewrite_ensures(hir: &HirProgram, r: &HirRule, text: &str) -> Option<String> 
 /// runtime 源码（复制进生成项目，使生成项目零依赖）。
 pub const RUNTIME_SOURCE: &str = include_str!("runtime.rs");
 
+/// SQLite 后端源码（仅 `--db sqlite` 模式复制进生成项目）。
+pub const RUNTIME_SQLITE_SOURCE: &str = include_str!("runtime_sqlite.rs");
+
 /// 类型的默认��（用于演示入口的播种）。
 fn default_value(hir: &HirProgram, ty: &str) -> String {
     let base = match ty.find('<') {
@@ -1165,10 +1348,16 @@ fn default_value(hir: &HirProgram, ty: &str) -> String {
 }
 
 /// 生成演示入口：构造 App、播种数据、调用每个 rule、打印结果。
-pub fn generate_entry(hir: &HirProgram) -> String {
+pub fn generate_entry(hir: &HirProgram, db_mode: &str) -> String {
     let mut out = String::new();
     out.push_str("pub fn run_demo() {\n");
-    out.push_str("    let mut app = App::default();\n");
+    let backend_expr = if db_mode == "sqlite" {
+        "std::rc::Rc::new(std::cell::RefCell::new(crate::runtime_sqlite::SqliteBackend::new(&std::env::var(\"HENG_DB_PATH\").unwrap_or_else(|_| \"heng.db\".to_string()), schema()).unwrap())) as std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>"
+    } else {
+        "std::rc::Rc::new(std::cell::RefCell::new(crate::runtime::MemoryBackend::new(schema()))) as std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>"
+    };
+    let _ = writeln!(out, "    let backend = {};", backend_expr);
+    out.push_str("    let mut app = App::new(backend);\n");
     for s in &hir.schemas {
         let row = schema_struct_name(&s.entity);
         let fields: Vec<String> = s
@@ -1185,9 +1374,7 @@ pub fn generate_entry(hir: &HirProgram) -> String {
         );
     }
     // 播种完成后提交，避免后续 rule 的回滚把种子数据也撤销。
-    for s in &hir.schemas {
-        let _ = writeln!(out, "    app.{}.commit();", snake(&s.entity));
-    }
+    out.push_str("    let _ = app.backend.borrow_mut().commit();\n");
     for r in &hir.rules {
         let fn_name = snake(&r.name);
         let ctx_name = format!("{}Ctx", pascal_case(&fn_name));
@@ -1214,7 +1401,7 @@ pub fn generate_entry(hir: &HirProgram) -> String {
     for s in &hir.schemas {
         let _ = writeln!(
             out,
-            "    println!(\"{}: {{:?}}\", app.{}.rows());",
+            "    println!(\"{}: {{:?}}\", app.{}.rows().unwrap());",
             s.entity,
             snake(&s.entity)
         );
