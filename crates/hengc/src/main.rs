@@ -26,14 +26,23 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
     if args.is_empty() {
-        return Err("用法: hengc check [--format text|json] <文件>...\n       hengc contract [--format text|json] <文件>...".to_string());
+        return Err("用法:\n  hengc check [--format text|json] <文件>...\n  hengc contract [--format text|json] <文件>...\n  hengc coverage [--format text|json] <文件>...\n  hengc build [--out <目录>] [--db memory|sqlite] <文件>...\n  hengc new rule --name <名字> [--in <目录>]".to_string());
     }
     let mut idx = 0usize;
     let command = args[0].clone();
     idx += 1;
+    // `new rule --name ...` 的 `rule` 是子命令的一部分，先跳过它再解析选项。
+    if command == "new" {
+        if args.get(1).map(|s| s.as_str()) != Some("rule") {
+            return Err("用法: hengc new rule --name <名字> [--in <目录>]".to_string());
+        }
+        idx = 2;
+    }
     let mut format = Format::Text;
     let mut out_dir: Option<String> = None;
     let mut db_mode: Option<String> = None;
+    let mut rule_name: Option<String> = None;
+    let mut rule_in: Option<String> = None;
     while idx < args.len() && args[idx].starts_with("--") {
         match args[idx].as_str() {
             "--format" => {
@@ -54,6 +63,18 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 out_dir = Some(v.clone());
                 idx += 1;
             }
+            "--name" => {
+                idx += 1;
+                let v = args.get(idx).ok_or_else(|| "--name 需要取值".to_string())?;
+                rule_name = Some(v.clone());
+                idx += 1;
+            }
+            "--in" => {
+                idx += 1;
+                let v = args.get(idx).ok_or_else(|| "--in 需要取值".to_string())?;
+                rule_in = Some(v.clone());
+                idx += 1;
+            }
             "--db" => {
                 idx += 1;
                 let v = args.get(idx).ok_or_else(|| "--db 需要取值".to_string())?;
@@ -68,6 +89,38 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     match command.as_str() {
         "check" => run_check(&paths, format),
         "contract" => run_contract(&paths, format),
+        "new" => {
+            // `hengc new rule --name <R> [--in <目录>]`
+            if !paths.is_empty() {
+                return Err("用法: hengc new rule --name <名字> [--in <目录>]".to_string());
+            }
+            let name = rule_name.ok_or_else(|| "--name 需要取值".to_string())?;
+            let dir = PathBuf::from(rule_in.unwrap_or_else(|| ".".to_string()));
+            let out_file = dir.join(format!("{}.heng", name));
+            if out_file.exists() {
+                return Err(format!("文件已存在，不覆盖: {}", out_file.display()));
+            }
+            // 扫描目录下的 .heng（排除即将生成的文件）→ HIR → 模板
+            let mut hir = hengc::hir::HirProgram::default();
+            let mut files = collect_heng_files(&dir);
+            files.retain(|f| f != &out_file);
+            for f in &files {
+                let src = std::fs::read_to_string(f)
+                    .map_err(|e| format!("读取 {} 失败: {}", f.display(), e))?;
+                let tokens = Lexer::new(&src).tokenize();
+                let ast = Parser::new(tokens).parse_program();
+                let h = hengc::hir::build_hir(&ast);
+                hir.types.extend(h.types);
+                hir.schemas.extend(h.schemas);
+                hir.states.extend(h.states);
+                hir.enums.extend(h.enums);
+                hir.rules.extend(h.rules);
+            }
+            let text = hengc::template::generate_rule_template(&hir, &name);
+            std::fs::write(&out_file, text).map_err(|e| e.to_string())?;
+            println!("已生成 {}", out_file.display());
+            Ok(ExitCode::from(0))
+        }
         "coverage" => {
             let programs = load_programs(&paths)?;
             let mut hir = hengc::hir::HirProgram::default();
@@ -95,7 +148,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             run_build(&paths, Path::new(&dir), &mode)
         }
         other => Err(format!(
-            "未知子命令 '{}'，仅支持 check、contract 与 build",
+            "未知子命令 '{}'，仅支持 check、contract、coverage、build 与 new",
             other
         )),
     }
