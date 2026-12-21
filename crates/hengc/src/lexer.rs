@@ -10,6 +10,8 @@ pub enum TokenKind {
     NumberLit(String),
     /// `->`
     Arrow,
+    /// `=>`
+    FatArrow,
     LParen,
     RParen,
     LBrace,
@@ -57,6 +59,7 @@ impl TokenKind {
             TokenKind::StringLit(_) => "string",
             TokenKind::NumberLit(_) => "number",
             TokenKind::Arrow => "->",
+            TokenKind::FatArrow => "=>",
             TokenKind::LParen => "(",
             TokenKind::RParen => ")",
             TokenKind::LBrace => "{",
@@ -243,6 +246,7 @@ impl<'a> Lexer<'a> {
         let two = rest.get(..2)?;
         match two {
             "->" => Some(TokenKind::Arrow),
+            "=>" => Some(TokenKind::FatArrow),
             ">=" => Some(TokenKind::Ge),
             "<=" => Some(TokenKind::Le),
             "==" => Some(TokenKind::EqEq),
@@ -454,5 +458,23 @@ mod tests {
             kinds("1.5"),
             vec![TokenKind::NumberLit("1.5".into()), TokenKind::Eof]
         );
+    }
+}
+
+#[cfg(test)]
+mod fat_arrow_tests {
+    use super::*;
+
+    #[test]
+    fn lexes_fat_arrow() {
+        let toks = Lexer::new("=>").tokenize();
+        assert_eq!(toks[0].kind, TokenKind::FatArrow);
+    }
+
+    #[test]
+    fn fat_arrow_is_distinct_from_equals_and_gt() {
+        let toks = Lexer::new("= >").tokenize();
+        assert_eq!(toks[0].kind, TokenKind::Equals);
+        assert_eq!(toks[1].kind, TokenKind::Gt);
     }
 }

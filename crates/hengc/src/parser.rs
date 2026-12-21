@@ -597,6 +597,25 @@ impl Parser {
                 rhs: Box::new(rhs),
             };
         }
+        // `or` 处理：最低优先级，出现在表达式层，因此 `let x = e or {...}`
+        // 与 `e or raise E;` 都能正确挂接。
+        if min_prec <= 1 && self.at_ident("or") {
+            self.bump();
+            let handler = if self.at_ident("raise") {
+                self.bump();
+                let error = self.parse_expr()?;
+                OrHandler::Raise {
+                    error: Box::new(error),
+                }
+            } else {
+                let b = self.parse_block()?;
+                OrHandler::Block(b)
+            };
+            lhs = Expr::Or {
+                expr: Box::new(lhs),
+                handler,
+            };
+        }
         Some(lhs)
     }
 
@@ -791,7 +810,7 @@ impl Parser {
         let mut sub = Parser::new(body);
         while !matches!(sub.peek().kind, TokenKind::Eof) {
             let pattern = sub.parse_pattern()?;
-            if matches!(sub.peek().kind, TokenKind::Arrow) {
+            if matches!(sub.peek().kind, TokenKind::FatArrow) {
                 sub.bump();
             }
             // 分支体既可能是表达式（`Some(s) => s`），也可能是语句（`None => return Err(...)`）。
@@ -997,27 +1016,9 @@ impl Parser {
         }
     }
 
-    /// 解析表达式语句（含 `or` 处理）。
+    /// 解析表达式语句。
     fn parse_expr_stmt(&mut self, line: usize) -> Option<Stmt> {
-        let mut expr = self.parse_expr()?;
-        // `expr or raise E` / `expr or { ... }`
-        if self.at_ident("or") {
-            self.bump();
-            let handler = if self.at_ident("raise") {
-                self.bump();
-                let error = self.parse_expr()?;
-                OrHandler::Raise {
-                    error: Box::new(error),
-                }
-            } else {
-                let b = self.parse_block()?;
-                OrHandler::Block(b)
-            };
-            expr = Expr::Or {
-                expr: Box::new(expr),
-                handler,
-            };
-        }
+        let expr = self.parse_expr()?;
         if matches!(self.peek().kind, TokenKind::Semi) {
             self.bump();
         }
@@ -1291,6 +1292,7 @@ fn tokens_to_text(toks: &[Token]) -> String {
             TokenKind::LBrace => "{".to_string(),
             TokenKind::RBrace => "}".to_string(),
             TokenKind::Arrow => "->".to_string(),
+            TokenKind::FatArrow => "=>".to_string(),
             TokenKind::LBrack => "[".to_string(),
             TokenKind::RBrack => "]".to_string(),
             TokenKind::EqEq => "==".to_string(),
@@ -2101,5 +2103,57 @@ mod impl_body_tests {
         let ast = parse(src);
         assert_eq!(ast.rules.len(), 1);
         assert!(ast.rules[0].impl_body.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod or_handler_tests {
+    use super::*;
+    use crate::lexer::Lexer;
+
+    fn stmts_of(src: &str) -> Vec<Stmt> {
+        let tokens = Lexer::new(src).tokenize();
+        Parser::new(tokens.clone()).parse_stmt_list(tokens)
+    }
+
+    #[test]
+    fn or_handler_attaches_in_let_initializer() {
+        // `let x = e or { ... }` —— or 处理必须挂在表达式层，否则会被拆成三条语句。
+        let stmts = stmts_of("let x = f(y) or { return Err(E); };");
+        assert_eq!(stmts.len(), 1, "得到 {:#?}", stmts);
+        match &stmts[0] {
+            Stmt::Let { init, .. } => {
+                assert!(matches!(init, Expr::Or { .. }), "得到 {:?}", init);
+            }
+            other => panic!("期望 Let, 得到 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn or_raise_attaches_in_expression_statement() {
+        let stmts = stmts_of("db.Sku.set_x(id: id) or raise E;");
+        assert_eq!(stmts.len(), 1, "得到 {:#?}", stmts);
+        match &stmts[0] {
+            Stmt::Expr { expr, .. } => {
+                assert!(matches!(expr, Expr::Or { .. }), "得到 {:?}", expr);
+            }
+            other => panic!("期望 Expr, 得到 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn match_expression_is_parsed_with_fat_arrow() {
+        let stmts = stmts_of("let sku = match (x) { Some(s) => s, None => return Err(E), };");
+        assert_eq!(stmts.len(), 1, "得到 {:#?}", stmts);
+        match &stmts[0] {
+            Stmt::Let { init, .. } => {
+                let arms = match init {
+                    Expr::Match { arms, .. } => arms,
+                    other => panic!("期望 Match, 得到 {:?}", other),
+                };
+                assert_eq!(arms.len(), 2);
+            }
+            other => panic!("期望 Let, 得到 {:?}", other),
+        }
     }
 }
