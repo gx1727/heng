@@ -9,4 +9,5 @@ pub mod expr;
 pub mod hir;
 pub mod lexer;
 pub mod parser;
+pub mod runtime;
 pub mod types;
