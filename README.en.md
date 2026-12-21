@@ -40,11 +40,9 @@ Requires Rust 1.98 or newer.
 git clone git@github.com:gx1727/heng.git
 cd heng
 
-# Build, or run `cargo install --path crates/hengc` to install into ~/.cargo/bin
-cargo build --release -p hengc
+# Install into ~/.cargo/bin (to try it without installing, replace `hengc` below with `cargo run -p hengc --`)
+cargo install --path crates/hengc
 ```
-
-The examples below assume a `hengc` binary; alternatively prefix commands with `cargo run -p hengc --`.
 
 ```bash
 # Static check: no output and exit code 0 means clean

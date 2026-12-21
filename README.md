@@ -40,11 +40,9 @@ AI 写代码的瓶颈，已经从「能不能写出来」变成「写出来的�
 git clone git@github.com:gx1727/heng.git
 cd heng
 
-# 构建（或 cargo install --path crates/hengc 安装到 ~/.cargo/bin）
-cargo build --release -p hengc
+# 安装到 ~/.cargo/bin（若只想临时使用，把下文的 hengc 换成 cargo run -p hengc --）
+cargo install --path crates/hengc
 ```
-
-以下示例假设使用 `hengc` 命令；也可以把 `hengc` 替换为 `cargo run -p hengc --`。
 
 ```bash
 # 静态检查：无输出且退出码为 0 表示通过
