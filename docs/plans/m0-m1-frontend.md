@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 把 `Rust 校验器原型代码.md` 落成真实的 `hengc` cargo crate，实现 Heng 的完整前端静态护栏（13 条诊断码全部可触发），并交付 `hengc check` 命令（文本 + JSON 输出）作为 AI 的快速反馈通道。
+**Goal:** 把 `../../prototype/rust-checker-prototype.md` 落成真实的 `hengc` cargo crate，实现 Heng 的完整前端静态护栏（13 条诊断码全部可触发），并交付 `hengc check` 命令（文本 + JSON 输出）作为 AI 的快速反馈通道。
 
 **Architecture:** 单 crate `hengc`（lib + bin），分四层：`lexer` → `parser`（产出 AST）→ `checks/`（六个静态检查模块，共享 `ProgramAst`）→ `cli`（`check` 子命令，文本/JSON 输出）。契约表达式在 v0.1 **按文本模式分析**（不建表达式 AST），`*_after` 快照由 impl 中的写调用参数合成。所有检查只依赖 AST，不连数据库、不调 cargo。
 
 **Tech Stack:** Rust 1.98（edition 2021）、cargo workspace、`serde` + `serde_json`（仅用于 JSON 诊断输出）、内置 `#[test]` 测试框架。M0/M1 不引入任何其他第三方依赖。
 
-**Spec:** `Heng 语言总体设计.md`（决策与边界）、`Heng v0.1 语言规范草案.md`（语法）、`Rust 校验器原型代码.md`（原型来源）
+**Spec:** `../design/overview.md`（决策与边界）、`../design/spec-v0.1.md`（语法）、`../../prototype/rust-checker-prototype.md`（原型来源）
 
 ---
 
@@ -422,7 +422,7 @@ Expected: FAIL，编译错误 `cannot find module lexer`（`lib.rs` 尚未声明
 
 - [ ] **Step 3: 实现 `lexer.rs`**
 
-以 `Rust 校验器原型代码.md` 第 1–200 行的 `TokenKind`/`Token`/`Lexer` 为基础，逐字移植以下行为：
+以 `../../prototype/rust-checker-prototype.md` 第 1–200 行的 `TokenKind`/`Token`/`Lexer` 为基础，逐字移植以下行为：
 
 - 空白跳过；`//` 到行尾为行注释；`/* ... */` 为块注释（未闭合块注释不 panic，视为到文件末尾结束）。
 - 字符串：`"` 开头，读到未转义的 `"` 结束；支持 `\"`、`\\`、`\n`、`\t`；未闭合时读到 EOF 结束（不 panic）。
@@ -2388,8 +2388,8 @@ git commit -m "test: 添加示例集与端到端回归测试"
 ### Task 13: 规范文档同步与诊断码表一致性测试
 
 **Files:**
-- Modify: `Heng v0.1 语言规范草案.md`
-- Modify: `衡(Heng)语言.md`
+- Modify: `../design/spec-v0.1.md`
+- Modify: `../design/positioning.md`
 - Create: `crates/hengc/tests/spec_sync.rs`
 
 **Interfaces:**
@@ -2407,7 +2407,7 @@ use std::path::Path;
 use hengc::diagnostic::ALL_CODES;
 
 fn spec_text() -> String {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Heng v0.1 语言规范草案.md");
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../design/spec-v0.1.md");
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("读取 {} 失败: {}", p.display(), e))
 }
 
@@ -2445,7 +2445,7 @@ Expected: FAIL，规范文档只有 4 条诊断码，报「代码中存在但规
 
 - [ ] **Step 3: 更新规范文档的诊断码表**
 
-把 `Heng v0.1 语言规范草案.md` 第 4 节的表格替换为下表（保留原有 4 条并补全 13 条，顺序按编号）：
+把 `../design/spec-v0.1.md` 第 4 节的表格替换为下表（保留原有 4 条并补全 13 条，顺序按编号）：
 
 | **诊断编号** | **级别** | **触发条件** | **纠正方向** |
 |---|---|---|---|
@@ -2468,7 +2468,7 @@ Expected: FAIL，规范文档只有 4 条诊断码，报「代码中存在但规
 - **`*_after` 快照来源**：`ensures` 中的 `*_after` 由编译器从 `effects` 声明的写操作**参数合成**——写操作的最终参数即该字段的 after 值（例如 `db.Sku.set_available(available_qty: next_qty)` ⇒ `sku_after.available_qty == next_qty`）。引用了没有写操作支撑的 after 值将报 `E405`。
 - **检查时机分层**：静态可判定的是单值精炼类型（常量字面量）、`effects` 白名单、状态跃迁合法性、事务结构与幂等结构；依赖运行时数据的跨对象不变量（`checks`、含 `*_before`/`*_after` 比较的 `ensures`）在运行期断言，并由 Spec-to-Test 生成用例覆盖。
 
-- [ ] **Step 4: 补齐 `衡(Heng)语言.md` 的类型信息**
+- [ ] **Step 4: 补齐 `../design/positioning.md` 的类型信息**
 
 把该文件中的表格替换为（新增一列「类型」，并把 `type` 定位为语言核心构造）：
 

@@ -4,7 +4,7 @@ use std::path::Path;
 use hengc::diagnostic::ALL_CODES;
 
 fn spec_text() -> String {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Heng v0.1 语言规范草案.md");
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design/spec-v0.1.md");
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("读取 {} 失败: {}", p.display(), e))
 }
 

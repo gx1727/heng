@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.98（edition 2021）；生成项目默认仍零依赖（Spec-to-Test 只用标准 `#[test]`，不用 proptest）。
 
-**Spec:** `Heng 语言总体设计.md`（§3.4 契约语义、§3.7 AI 协同闭环、§3.8 双视图）
+**Spec:** `../design/overview.md`（§3.4 契约语义、§3.7 AI 协同闭环、§3.8 双视图）
 
 ---
 

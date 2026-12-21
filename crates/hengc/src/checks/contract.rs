@@ -1,6 +1,6 @@
 //! 契约检查：E401 契约不可验证、E402 context 副作用、E405 after 快照缺失、W103 缺 ensures。
 //!
-//! 核心语义（见 `Heng 语言总体设计.md` §3.4）：
+//! 核心语义（见 `docs/design/overview.md` §3.4）：
 //! - `*_after` 快照由 impl 中对应实体的写调用的**具名参数**合成；
 //! - `ensures` 引用的 `X_after` 若没有对应写操作 → E405；
 //! - `ensures` 引用的 `X_after.field` 若 field 不在写调用参数中 → E401；

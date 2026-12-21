@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.98（edition 2021）；默认生成项目零依赖；`--db sqlite` 模式引入 `rusqlite 0.40`（`bundled`，离线可编译）。
 
-**Spec:** `Heng 语言总体设计.md`（§3.5 并发/事务/一致性、§3.6 编译管线）
+**Spec:** `../design/overview.md`（§3.5 并发/事务/一致性、§3.6 编译管线）
 
 ---
 

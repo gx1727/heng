@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.98（edition 2021）、cargo workspace；不新增第三方依赖。
 
-**Spec:** `Heng 语言总体设计.md`（§3.1 不可变数据模型、§3.4 契约语义）、`Heng v0.1 语言规范草案.md`（§3.1 `ReserveStock` 完整示例——本计划的语法覆盖面以它为准）
+**Spec:** `../design/overview.md`（§3.1 不可变数据模型、§3.4 契约语义）、`../design/spec-v0.1.md`（§3.1 `ReserveStock` 完整示例——本计划的语法覆盖面以它为准）
 
 ---
 

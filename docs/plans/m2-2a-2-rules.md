@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.98（edition 2021）；生成项目零外部依赖；`hengc` 自身仍只用 `serde` + `serde_json`。
 
-**Spec:** `Heng 语言总体设计.md`（§3.4 契约语义、§3.5 并发事务、§3.6 编译管线）、`Heng v0.1 语言规范草案.md`（§3.1 `ReserveStock` 示例）
+**Spec:** `../design/overview.md`（§3.4 契约语义、§3.5 并发事务、§3.6 编译管线）、`../design/spec-v0.1.md`（§3.1 `ReserveStock` 示例）
 
 ---
 

@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.98（edition 2021）、cargo workspace；不新增任何第三方依赖。
 
-**Spec:** `Heng 语言总体设计.md`（§3.3 精炼类型、§3.4 契约语义）、`Heng v0.1 语言规范草案.md`（§3.2 关键语义约定、§4 诊断表）
+**Spec:** `../design/overview.md`（§3.3 精炼类型、§3.4 契约语义）、`../design/spec-v0.1.md`（§3.2 关键语义约定、§4 诊断表）
 
 ---
 
@@ -745,7 +745,7 @@ Expected: FAIL，编译错误 `cannot find value E404_REQUIRES_UNSATISFIABLE` �
 //! requires 前提检查：E404 前提不可满足、W104 前提冗余，
 //! 并复用 E501（类型不匹配）与 E503（未声明名称）。
 //!
-//! 见 `Heng 语言总体设计.md` §3.3：精炼类型是**值域保证**，
+//! 见 `../design/overview.md` §3.3：精炼类型是**值域保证**，
 //! 因此被类型蕴含的前提是冗余的，与类型矛盾的前提永不成立。
 
 use crate::ast::{Operand, ProgramAst, TypeKind};
@@ -1077,7 +1077,7 @@ git commit -m "feat: 新增 hengc contract 契约体检子命令"
 ### Task 5: 规范同步与示例更新
 
 **Files:**
-- Modify: `Heng v0.1 语言规范草案.md`
+- Modify: `../design/spec-v0.1.md`
 - Modify: `examples/valid_reserve_stock.heng`
 - Modify: `crates/hengc/tests/examples.rs`
 
@@ -1143,7 +1143,7 @@ Expected: FAIL——`spec_sync` 报「代码中存在但规范未记录: E404...
 
 - [ ] **Step 3: 同步规范文档**
 
-在 `Heng v0.1 语言规范草案.md` 的诊断码表中按编号插入两行（`W104` 紧跟 `W103` 之后，`E404` 紧跟 `E403` 之后）：
+在 `../design/spec-v0.1.md` 的诊断码表中按编号插入两行（`W104` 紧跟 `W103` 之后，`E404` 紧跟 `E403` 之后）：
 
 | `W104_REQUIRES_REDUNDANT` | WARN | `requires` 前提已被参数类型的取值范围完全蕴含 | 删除冗余前提，或改用更强的精炼类型约束 |
 | `E404_REQUIRES_UNSATISFIABLE` | ERROR | `requires` 前提与参数类型的取值范围矛盾，永不成立 | 修正前提或放宽类型约束 |
