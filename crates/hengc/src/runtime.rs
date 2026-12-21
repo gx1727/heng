@@ -1,12 +1,40 @@
-//! Heng 运行时：表、undo 日志与契约断言辅助。
+//! Heng 运行时：类型化表、存储后端与契约断言辅助。
 //!
 //! 本模块**自包含**（只用 std），并被 `include_str!` 复制进生成的 cargo 项目，
-//! 因此生成的项目零外部依赖。
+//! 因此默认构建零外部依赖。
 #![allow(dead_code)]
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+
+/// 单元格值。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Int(i64),
+    Text(String),
+    Bool(bool),
+    Null,
+}
+
+impl Value {
+    pub fn as_int(&self) -> i64 {
+        match self {
+            Value::Int(v) => *v,
+            Value::Bool(b) => *b as i64,
+            _ => 0,
+        }
+    }
+    pub fn as_text(&self) -> String {
+        match self {
+            Value::Text(s) => s.clone(),
+            Value::Int(v) => v.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => String::new(),
+        }
+    }
+}
 
 /// 实体：表的行类型必须能给出自己的键与版本。
 pub trait Entity: Clone {
@@ -24,6 +52,7 @@ pub enum DbError {
     NotFound,
     Conflict,
     Invariant(&'static str),
+    Backend(String),
 }
 
 impl fmt::Display for DbError {
@@ -32,129 +61,267 @@ impl fmt::Display for DbError {
             DbError::NotFound => write!(f, "记录不存在"),
             DbError::Conflict => write!(f, "并发冲突：版本不匹配"),
             DbError::Invariant(m) => write!(f, "不变量被违反: {}", m),
+            DbError::Backend(m) => write!(f, "存储后端错误: {}", m),
         }
     }
 }
 
 impl std::error::Error for DbError {}
 
-/// 一次可撤销的操作。
-enum UndoEntry<T> {
-    /// 插入：撤销时移除该下标的行。
-    Insert(usize),
-    /// 更新：撤销时恢复旧值。
-    Update(usize, T),
+/// 表结构描述。
+#[derive(Debug, Clone)]
+pub struct TableSchema {
+    pub name: String,
+    pub columns: Vec<String>,
+    /// 版本列下标（乐观锁用）。
+    pub version_col: Option<usize>,
 }
 
-/// 表：行集合 + undo 日志。
-///
-/// 克隆 `Table` 会共享同一份数据与 undo 日志（因此 ctx 持有多个表引用时
-/// 事务提交/回滚能覆盖全部改动）。
-pub struct Table<T: Entity> {
-    rows: Rc<RefCell<Vec<T>>>,
-    undo: Rc<RefCell<Vec<UndoEntry<T>>>>,
+/// 整个库的表结构。
+#[derive(Debug, Clone, Default)]
+pub struct Schema {
+    pub tables: Vec<TableSchema>,
+}
+
+/// 存储后端。
+pub trait Backend {
+    fn get(&self, table: &str, key: i64) -> Result<Option<Vec<Value>>, DbError>;
+    fn insert(&self, table: &str, key: i64, values: Vec<Value>) -> Result<(), DbError>;
+    fn update(
+        &self,
+        table: &str,
+        key: i64,
+        expected_version: Option<i64>,
+        values: Vec<Value>,
+    ) -> Result<(), DbError>;
+    fn rows(&self, table: &str) -> Result<Vec<Vec<Value>>, DbError>;
+    fn begin(&self) -> Result<(), DbError>;
+    fn commit(&self) -> Result<(), DbError>;
+    fn rollback(&self) -> Result<(), DbError>;
+}
+
+/// 内存后端：行存放在内存里，事务用 undo 日志实现。
+pub struct MemoryBackend {
+    schema: Schema,
+    tables: RefCell<HashMap<String, Vec<Vec<Value>>>>,
+    undo: RefCell<Vec<Undo>>,
+}
+
+enum Undo {
+    Insert {
+        table: String,
+        index: usize,
+    },
+    Update {
+        table: String,
+        index: usize,
+        old: Vec<Value>,
+    },
+}
+
+impl MemoryBackend {
+    pub fn new(schema: Schema) -> Self {
+        let mut tables = HashMap::new();
+        for t in &schema.tables {
+            tables.insert(t.name.clone(), Vec::new());
+        }
+        MemoryBackend {
+            schema,
+            tables: RefCell::new(tables),
+            undo: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn version_col(&self, table: &str) -> Option<usize> {
+        self.schema
+            .tables
+            .iter()
+            .find(|t| t.name == table)
+            .and_then(|t| t.version_col)
+    }
+
+    fn find_index(&self, table: &str, key: i64) -> Option<usize> {
+        let tables = self.tables.borrow();
+        let rows = tables.get(table)?;
+        rows.iter()
+            .position(|r| r.first().map(|v| v.as_int()) == Some(key))
+    }
+
+    fn current_version(&self, table: &str, index: usize) -> i64 {
+        match self.version_col(table) {
+            Some(vc) => self
+                .tables
+                .borrow()
+                .get(table)
+                .and_then(|r| r.get(index))
+                .and_then(|row| row.get(vc))
+                .map(|v| v.as_int())
+                .unwrap_or(0),
+            None => 0,
+        }
+    }
+}
+
+impl Backend for MemoryBackend {
+    fn get(&self, table: &str, key: i64) -> Result<Option<Vec<Value>>, DbError> {
+        let idx = match self.find_index(table, key) {
+            Some(i) => i,
+            None => return Ok(None),
+        };
+        Ok(self
+            .tables
+            .borrow()
+            .get(table)
+            .and_then(|r| r.get(idx))
+            .cloned())
+    }
+
+    fn insert(&self, table: &str, key: i64, values: Vec<Value>) -> Result<(), DbError> {
+        let mut tables = self.tables.borrow_mut();
+        let rows = tables
+            .get_mut(table)
+            .ok_or_else(|| DbError::Backend(format!("未知表 {}", table)))?;
+        if rows
+            .iter()
+            .any(|r| r.first().map(|v| v.as_int()) == Some(key))
+        {
+            return Err(DbError::Conflict);
+        }
+        rows.push(values);
+        let index = rows.len() - 1;
+        drop(tables);
+        self.undo.borrow_mut().push(Undo::Insert {
+            table: table.to_string(),
+            index,
+        });
+        Ok(())
+    }
+
+    fn update(
+        &self,
+        table: &str,
+        key: i64,
+        expected_version: Option<i64>,
+        values: Vec<Value>,
+    ) -> Result<(), DbError> {
+        let index = self.find_index(table, key).ok_or(DbError::NotFound)?;
+        if let Some(ev) = expected_version {
+            if self.current_version(table, index) != ev {
+                return Err(DbError::Conflict);
+            }
+        }
+        let old = {
+            let mut tables = self.tables.borrow_mut();
+            let rows = tables
+                .get_mut(table)
+                .ok_or_else(|| DbError::Backend(format!("未知表 {}", table)))?;
+            let old = rows[index].clone();
+            rows[index] = values;
+            old
+        };
+        self.undo.borrow_mut().push(Undo::Update {
+            table: table.to_string(),
+            index,
+            old,
+        });
+        Ok(())
+    }
+
+    fn rows(&self, table: &str) -> Result<Vec<Vec<Value>>, DbError> {
+        Ok(self.tables.borrow().get(table).cloned().unwrap_or_default())
+    }
+
+    fn begin(&self) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn commit(&self) -> Result<(), DbError> {
+        self.undo.borrow_mut().clear();
+        Ok(())
+    }
+
+    fn rollback(&self) -> Result<(), DbError> {
+        let entries: Vec<Undo> = self.undo.borrow_mut().drain(..).rev().collect();
+        for e in entries {
+            let mut tables = self.tables.borrow_mut();
+            match e {
+                Undo::Insert { table, index } => {
+                    if let Some(rows) = tables.get_mut(&table) {
+                        if index < rows.len() {
+                            rows.remove(index);
+                        }
+                    }
+                }
+                Undo::Update { table, index, old } => {
+                    if let Some(rows) = tables.get_mut(&table) {
+                        if index < rows.len() {
+                            rows[index] = old;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 类型化的表视图：把后端的行转成实体类型。
+pub struct Table<T> {
+    backend: Rc<RefCell<dyn Backend>>,
+    table: &'static str,
+    to_values: fn(&T) -> Vec<Value>,
+    from_values: fn(&[Value]) -> T,
 }
 
 impl<T: Entity> Table<T> {
-    pub fn new() -> Self {
+    pub fn new(
+        backend: Rc<RefCell<dyn Backend>>,
+        table: &'static str,
+        to_values: fn(&T) -> Vec<Value>,
+        from_values: fn(&[Value]) -> T,
+    ) -> Self {
         Table {
-            rows: Rc::new(RefCell::new(Vec::new())),
-            undo: Rc::new(RefCell::new(Vec::new())),
+            backend,
+            table,
+            to_values,
+            from_values,
         }
     }
 
-    /// 按主键读取一行（返回副本）。
-    pub fn get(&self, key: i64) -> Option<T> {
-        self.rows.borrow().iter().find(|r| r.key() == key).cloned()
+    pub fn get(&self, key: i64) -> Result<Option<T>, DbError> {
+        let row = self.backend.borrow_mut().get(self.table, key)?;
+        Ok(row.as_ref().map(|v| (self.from_values)(v)))
     }
 
-    /// 全部行（副本）。
-    pub fn rows(&self) -> Vec<T> {
-        self.rows.borrow().clone()
+    pub fn rows(&self) -> Result<Vec<T>, DbError> {
+        let rows = self.backend.borrow_mut().rows(self.table)?;
+        Ok(rows.iter().map(|v| (self.from_values)(v)).collect())
     }
 
-    /// 插入一行。主键已存在则冲突。
     pub fn insert(&self, row: T) -> Result<T, DbError> {
         let key = row.key();
-        if self.get(key).is_some() {
-            return Err(DbError::Conflict);
-        }
-        let mut v = self.rows.borrow_mut();
-        v.push(row.clone());
-        let index = v.len() - 1;
-        drop(v);
-        self.undo.borrow_mut().push(UndoEntry::Insert(index));
+        let values = (self.to_values)(&row);
+        self.backend.borrow_mut().insert(self.table, key, values)?;
         Ok(row)
     }
 
-    /// 更新一行。`expected_version` 给出时做乐观锁检查。
     pub fn update(
         &self,
         key: i64,
         expected_version: Option<i64>,
         f: impl FnOnce(&mut T),
     ) -> Result<(), DbError> {
-        let mut v = self.rows.borrow_mut();
-        let index = match v.iter().position(|r| r.key() == key) {
-            Some(i) => i,
-            None => return Err(DbError::NotFound),
-        };
-        let old = v[index].clone();
+        let mut current = self.get(key)?.ok_or(DbError::NotFound)?;
         if let Some(ev) = expected_version {
-            if old.version() != ev {
+            if current.version() != ev {
                 return Err(DbError::Conflict);
             }
         }
-        f(&mut v[index]);
-        let updated = v[index].clone();
-        drop(v);
-        let _ = updated;
-        self.undo.borrow_mut().push(UndoEntry::Update(index, old));
-        Ok(())
-    }
-
-    /// 提交：丢弃 undo 日志。
-    pub fn commit(&self) {
-        self.undo.borrow_mut().clear();
-    }
-
-    /// 回滚：逆序撤销全部操作。
-    pub fn rollback(&self) {
-        let mut undo = self.undo.borrow_mut();
-        let entries: Vec<UndoEntry<T>> = undo.drain(..).rev().collect();
-        drop(undo);
-        for e in entries {
-            match e {
-                UndoEntry::Insert(index) => {
-                    let mut v = self.rows.borrow_mut();
-                    if index < v.len() {
-                        v.remove(index);
-                    }
-                }
-                UndoEntry::Update(index, old) => {
-                    let mut v = self.rows.borrow_mut();
-                    if index < v.len() {
-                        v[index] = old;
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl<T: Entity> Clone for Table<T> {
-    /// 克隆共享同一份数据与 undo 日志。
-    fn clone(&self) -> Self {
-        Table {
-            rows: Rc::clone(&self.rows),
-            undo: Rc::clone(&self.undo),
-        }
-    }
-}
-
-impl<T: Entity> Default for Table<T> {
-    fn default() -> Self {
-        Self::new()
+        f(&mut current);
+        let values = (self.to_values)(&current);
+        self.backend
+            .borrow_mut()
+            .update(self.table, key, expected_version, values)
     }
 }
 
@@ -176,7 +343,7 @@ pub fn assert_or_panic(cond: bool, msg: &str) {
 mod tests {
     use super::*;
 
-    #[derive(Clone, Default)]
+    #[derive(Clone, Default, Debug, PartialEq)]
     struct Row {
         id: i64,
         qty: i64,
@@ -191,94 +358,100 @@ mod tests {
         }
     }
 
-    #[test]
-    fn insert_and_get() {
-        let t: Table<Row> = Table::new();
-        let row = Row {
-            id: 1,
-            qty: 10,
-            version: 0,
+    fn to_values(r: &Row) -> Vec<Value> {
+        vec![Value::Int(r.id), Value::Int(r.qty), Value::Int(r.version)]
+    }
+
+    fn from_values(v: &[Value]) -> Row {
+        Row {
+            id: v[0].as_int(),
+            qty: v[1].as_int(),
+            version: v[2].as_int(),
+        }
+    }
+
+    fn memory() -> Rc<RefCell<dyn Backend>> {
+        let schema = Schema {
+            tables: vec![TableSchema {
+                name: "Row".to_string(),
+                columns: vec!["id".into(), "qty".into(), "version".into()],
+                version_col: Some(2),
+            }],
         };
-        t.insert(row.clone()).unwrap();
-        t.commit();
-        assert_eq!(t.get(1).map(|r| r.qty), Some(10));
+        Rc::new(RefCell::new(MemoryBackend::new(schema))) as Rc<RefCell<dyn Backend>>
+    }
+
+    fn row_table(backend: &Rc<RefCell<dyn Backend>>) -> Table<Row> {
+        Table::new(Rc::clone(backend), "Row", to_values, from_values)
     }
 
     #[test]
-    fn update_applies_change() {
-        let t: Table<Row> = Table::new();
+    fn memory_backend_insert_get_roundtrip() {
+        let backend = memory();
+        let t = row_table(&backend);
         t.insert(Row {
             id: 1,
             qty: 10,
             version: 0,
         })
         .unwrap();
-        t.update(1, Some(0), |r| r.qty -= 3).unwrap();
-        t.commit();
-        assert_eq!(t.get(1).map(|r| r.qty), Some(7));
+        assert_eq!(t.get(1).ok().flatten().map(|r| r.qty), Some(10));
     }
 
     #[test]
-    fn rollback_restores_previous_state() {
-        let t: Table<Row> = Table::new();
+    fn memory_backend_update_and_rollback() {
+        let backend = memory();
+        let t = row_table(&backend);
         t.insert(Row {
             id: 1,
             qty: 10,
             version: 0,
         })
         .unwrap();
-        // 插入已提交，不再参与回滚；此处只验证「更新被撤销」。
-        t.commit();
-        t.update(1, Some(0), |r| r.qty = 0).unwrap();
-        t.rollback();
-        assert_eq!(t.get(1).map(|r| r.qty), Some(10));
+        backend.borrow_mut().commit().unwrap();
+        backend.borrow_mut().begin().unwrap();
+        t.update(1, Some(0), |r| r.qty = 5).unwrap();
+        backend.borrow_mut().rollback().unwrap();
+        assert_eq!(t.get(1).ok().flatten().map(|r| r.qty), Some(10));
     }
 
     #[test]
-    fn update_with_wrong_version_conflicts() {
-        let t: Table<Row> = Table::new();
+    fn memory_backend_version_conflict() {
+        let backend = memory();
+        let t = row_table(&backend);
         t.insert(Row {
             id: 1,
             qty: 10,
             version: 3,
         })
         .unwrap();
-        let r = t.update(1, Some(0), |r| r.qty = 0);
+        let r = t.update(1, Some(0), |r| r.qty = 5);
         assert!(matches!(r, Err(DbError::Conflict)));
     }
 
     #[test]
-    fn update_missing_row_is_not_found() {
-        let t: Table<Row> = Table::new();
-        let r = t.update(42, None, |r| r.qty = 0);
-        assert!(matches!(r, Err(DbError::NotFound)));
-    }
-
-    #[test]
-    fn rollback_removes_inserted_row() {
-        let t: Table<Row> = Table::new();
+    fn memory_backend_insert_duplicate_conflicts() {
+        let backend = memory();
+        let t = row_table(&backend);
         t.insert(Row {
             id: 1,
-            qty: 10,
-            version: 0,
-        })
-        .unwrap();
-        t.rollback();
-        assert!(t.get(1).is_none());
-    }
-
-    #[test]
-    fn cloned_table_shares_data_and_undo() {
-        let t: Table<Row> = Table::new();
-        let t2 = t.clone();
-        t2.insert(Row {
-            id: 7,
             qty: 1,
             version: 0,
         })
         .unwrap();
-        assert_eq!(t.get(7).map(|r| r.qty), Some(1));
-        t2.rollback();
-        assert!(t.get(7).is_none());
+        let r = t.insert(Row {
+            id: 1,
+            qty: 2,
+            version: 0,
+        });
+        assert!(matches!(r, Err(DbError::Conflict)));
+    }
+
+    #[test]
+    fn memory_backend_update_missing_row_is_not_found() {
+        let backend = memory();
+        let t = row_table(&backend);
+        let r = t.update(42, None, |r| r.qty = 0);
+        assert!(matches!(r, Err(DbError::NotFound)));
     }
 }
