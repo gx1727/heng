@@ -515,6 +515,9 @@ impl Parser {
                                 }
                             }
                             if let Some(b) = sub.collect_brace_block() {
+                                // 新：解析为语句序列（M2-1）。
+                                rule.impl_body = sub.parse_stmt_list(b.clone());
+                                // 旧：token 扫描结果暂时保留，Task 5 统一迁移到 AST。
                                 scan_impl_block(&b, &mut rule);
                             }
                         }
@@ -2468,5 +2471,44 @@ mod expr_tests {
             }
             other => panic!("期望 Unary, 得到 {:?}", other),
         }
+    }
+}
+
+#[cfg(test)]
+mod impl_body_tests {
+    use super::*;
+    use crate::lexer::Lexer;
+
+    fn parse(src: &str) -> ProgramAst {
+        Parser::new(Lexer::new(src).tokenize()).parse_program()
+    }
+
+    #[test]
+    fn rule_impl_body_is_parsed_into_statements() {
+        let src = r#"
+        rule A() {
+          impl @ai {
+            let sku = sku_before.unwrap();
+            transaction {
+              db.Sku.set_available(id: sku_id) or raise ReserveError.Conflict;
+            } on_abort(err) { return Err(err); }
+            return Ok(ReservationStatus.Reserved);
+          }
+        }
+        "#;
+        let ast = parse(src);
+        let body = &ast.rules[0].impl_body;
+        assert_eq!(body.len(), 3, "得到 {:?}", body);
+        assert!(matches!(&body[0], Stmt::Let { name, .. } if name == "sku"));
+        assert!(matches!(&body[1], Stmt::Transaction { .. }));
+        assert!(matches!(&body[2], Stmt::Return { .. }));
+    }
+
+    #[test]
+    fn impl_body_keeps_rule_when_body_is_empty() {
+        let src = "rule A() { impl @ai { } }";
+        let ast = parse(src);
+        assert_eq!(ast.rules.len(), 1);
+        assert!(ast.rules[0].impl_body.is_empty());
     }
 }
