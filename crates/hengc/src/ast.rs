@@ -3,9 +3,18 @@
 #[derive(Debug, Clone, Default)]
 pub struct ProgramAst {
     pub types: Vec<TypeDecl>,
+    pub enums: Vec<EnumDecl>,
     pub schemas: Vec<SchemaDecl>,
     pub states: Vec<StateDecl>,
     pub rules: Vec<RuleDecl>,
+}
+
+/// `enum` 声明：用户自定义的枚举（错误类型、状态集合等）。
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<String>,
+    pub line: usize,
 }
 
 #[derive(Debug, Clone)]

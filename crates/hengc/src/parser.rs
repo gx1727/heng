@@ -33,6 +33,11 @@ impl Parser {
                             let schemas = self.parse_schema_decl();
                             ast.schemas.extend(schemas);
                         }
+                        "enum" => {
+                            if let Some(e) = self.parse_enum_decl() {
+                                ast.enums.push(e);
+                            }
+                        }
                         "state" => {
                             if let Some(s) = self.parse_state_decl() {
                                 ast.states.push(s);
@@ -359,6 +364,33 @@ impl Parser {
             });
         }
         schemas
+    }
+
+    /// 解析 `enum Name { Variant; ... }`。
+    pub fn parse_enum_decl(&mut self) -> Option<EnumDecl> {
+        let line = self.peek().line;
+        self.bump(); // `enum`
+        let (name, _) = self.expect_ident()?;
+        let body = self.collect_brace_block()?;
+        let mut variants = Vec::new();
+        let mut sub = Parser::new(body);
+        while !matches!(sub.peek().kind, TokenKind::Eof) {
+            match sub.expect_ident() {
+                Some((v, _)) => variants.push(v),
+                None => {
+                    sub.bump();
+                    continue;
+                }
+            }
+            if matches!(sub.peek().kind, TokenKind::Semi) {
+                sub.bump();
+            }
+        }
+        Some(EnumDecl {
+            name,
+            variants,
+            line,
+        })
     }
 
     pub fn parse_state_decl(&mut self) -> Option<StateDecl> {
@@ -2155,5 +2187,36 @@ mod or_handler_tests {
             }
             other => panic!("期望 Let, 得到 {:?}", other),
         }
+    }
+}
+
+#[cfg(test)]
+mod enum_tests {
+    use super::*;
+    use crate::lexer::Lexer;
+
+    fn parse(src: &str) -> ProgramAst {
+        Parser::new(Lexer::new(src).tokenize()).parse_program()
+    }
+
+    #[test]
+    fn parses_enum_declaration() {
+        let src = "enum ReserveError { SkuNotFound; InsufficientStock; Conflict; }";
+        let ast = parse(src);
+        assert_eq!(ast.enums.len(), 1);
+        assert_eq!(ast.enums[0].name, "ReserveError");
+        assert_eq!(
+            ast.enums[0].variants,
+            vec![
+                "SkuNotFound".to_string(),
+                "InsufficientStock".to_string(),
+                "Conflict".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn enum_with_unknown_member_does_not_panic() {
+        let _ = parse("enum E { A; ; }");
     }
 }
