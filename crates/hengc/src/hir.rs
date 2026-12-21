@@ -1,0 +1,219 @@
+//! HIR —— 类型解析后的程序模型。
+//!
+//! 契约、effects、状态机的语义**只在这里定义一次**；后端只是 HIR 的消费者。
+
+use crate::ast::{ProgramAst, TypeKind};
+
+#[derive(Debug, Clone, Default)]
+pub struct HirProgram {
+    pub types: Vec<HirType>,
+    pub schemas: Vec<HirSchema>,
+    pub states: Vec<HirState>,
+    pub enums: Vec<HirEnum>,
+    pub rules: Vec<HirRule>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirType {
+    pub name: String,
+    pub kind: HirTypeKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum HirTypeKind {
+    Int {
+        min: Option<i64>,
+        max: Option<i64>,
+    },
+    Decimal {
+        currency: String,
+        scale: u32,
+        min: Option<i64>,
+        max: Option<i64>,
+    },
+    Id {
+        entity: String,
+    },
+    Alias {
+        target: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct HirSchema {
+    pub entity: String,
+    pub fields: Vec<HirField>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirField {
+    pub name: String,
+    pub ty: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirState {
+    pub name: String,
+    pub variants: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirEnum {
+    pub name: String,
+    pub variants: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirRule {
+    pub name: String,
+    pub params: Vec<HirParam>,
+    pub return_type: Option<String>,
+    pub intent: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirParam {
+    pub name: String,
+    pub ty: String,
+}
+
+/// 由 AST 构建 HIR：解析别名链，收集各类声明。
+pub fn build_hir(ast: &ProgramAst) -> HirProgram {
+    let mut program = HirProgram::default();
+
+    for t in &ast.types {
+        program.types.push(HirType {
+            name: t.name.clone(),
+            kind: resolve_kind(&t.name, &t.kind, ast, 0),
+        });
+    }
+    for s in &ast.schemas {
+        program.schemas.push(HirSchema {
+            entity: s.entity.clone(),
+            fields: s
+                .fields
+                .iter()
+                .map(|f| HirField {
+                    name: f.name.clone(),
+                    ty: f.ty.clone(),
+                })
+                .collect(),
+        });
+    }
+    for s in &ast.states {
+        program.states.push(HirState {
+            name: s.name.clone(),
+            variants: s.variants.clone(),
+        });
+    }
+    for e in &ast.enums {
+        program.enums.push(HirEnum {
+            name: e.name.clone(),
+            variants: e.variants.clone(),
+        });
+    }
+    for r in &ast.rules {
+        program.rules.push(HirRule {
+            name: r.name.clone(),
+            params: r
+                .params
+                .iter()
+                .map(|p| HirParam {
+                    name: p.name.clone(),
+                    ty: p.ty.clone(),
+                })
+                .collect(),
+            return_type: r.return_type.clone(),
+            intent: r.intent.clone(),
+        });
+    }
+    program
+}
+
+/// 解析别名链，得到类型的最终形态。
+fn resolve_kind(name: &str, kind: &TypeKind, ast: &ProgramAst, depth: usize) -> HirTypeKind {
+    if depth > 16 {
+        return HirTypeKind::Alias {
+            target: name.to_string(),
+        };
+    }
+    match kind {
+        TypeKind::Int { min, max } => HirTypeKind::Int {
+            min: *min,
+            max: *max,
+        },
+        TypeKind::Decimal {
+            currency,
+            scale,
+            min,
+            max,
+        } => HirTypeKind::Decimal {
+            currency: currency.clone(),
+            scale: *scale,
+            min: *min,
+            max: *max,
+        },
+        TypeKind::Id { entity } => HirTypeKind::Id {
+            entity: entity.clone(),
+        },
+        TypeKind::Alias { target } => match ast.types.iter().find(|t| &t.name == target) {
+            Some(next) => resolve_kind(&next.name, &next.kind, ast, depth + 1),
+            None => HirTypeKind::Alias {
+                target: target.clone(),
+            },
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn hir(src: &str) -> HirProgram {
+        let ast = Parser::new(Lexer::new(src).tokenize()).parse_program();
+        build_hir(&ast)
+    }
+
+    #[test]
+    fn resolves_alias_chain() {
+        let h = hir("type A = B; type B = Int(min: 1, max: 9);");
+        assert_eq!(h.types.len(), 2);
+        assert_eq!(h.types[0].name, "A");
+        assert!(matches!(
+            h.types[0].kind,
+            HirTypeKind::Int {
+                min: Some(1),
+                max: Some(9)
+            }
+        ));
+    }
+
+    #[test]
+    fn collects_schemas_states_enums() {
+        let h = hir("schema { Sku { id: SkuId; } } state S { A; B; } enum E { X; }");
+        assert_eq!(h.schemas.len(), 1);
+        assert_eq!(h.schemas[0].entity, "Sku");
+        assert_eq!(h.schemas[0].fields.len(), 1);
+        assert_eq!(h.states.len(), 1);
+        assert_eq!(h.states[0].variants.len(), 2);
+        assert_eq!(h.enums.len(), 1);
+        assert_eq!(h.enums[0].name, "E");
+    }
+
+    #[test]
+    fn keeps_rule_signature() {
+        let h = hir("rule R(a: SkuId, b: Quantity): Result<S, E> { impl @ai {} }");
+        assert_eq!(h.rules.len(), 1);
+        assert_eq!(h.rules[0].params.len(), 2);
+        assert_eq!(h.rules[0].params[1].ty, "Quantity");
+        assert_eq!(h.rules[0].return_type.as_deref(), Some("Result<S, E>"));
+    }
+
+    #[test]
+    fn alias_cycle_does_not_hang() {
+        let h = hir("type A = B; type B = A;");
+        assert_eq!(h.types.len(), 2);
+    }
+}

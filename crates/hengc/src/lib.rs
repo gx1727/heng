@@ -5,6 +5,7 @@ pub mod ast;
 pub mod checks;
 pub mod diagnostic;
 pub mod expr;
+pub mod hir;
 pub mod lexer;
 pub mod parser;
 pub mod types;
