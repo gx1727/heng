@@ -135,32 +135,44 @@ pub fn generate_types(hir: &HirProgram) -> String {
     out
 }
 
+/// 转义 Rust 字符串字面量中的反斜杠与引号。
+fn escape_quotes(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// 转义 Rust 格式串中的花括号（`{` → `{{`，`}` → `}}`）。
+fn escape_braces(s: &str) -> String {
+    s.replace('{', "{{").replace('}', "}}")
+}
+
+/// 生成一行 `println!`。
+///
+/// 整条消息是**一个字面量**（不是格式串 + 参数），因此其中的花括号必须转义，
+/// 否则生成的 Rust 代码会把它当成格式占位符而编译失败。
+fn gen_println(out: &mut String, text: &str) {
+    out.push_str("    println!(\"");
+    out.push_str(&escape_braces(&escape_quotes(text)));
+    out.push_str("\");\n");
+}
+
 /// 生成打印 API 目录的函数（编译期已知的常量列表）。
 pub fn generate_api_printer(hir: &HirProgram) -> String {
     let mut out = String::new();
     out.push_str("pub fn print_api() {\n");
-    out.push_str("    println!(\"=== Heng API 目录 ===\");\n");
+    gen_println(&mut out, "=== Heng API 目录 ===");
     for t in &hir.types {
-        let _ = writeln!(out, "    println!(\"  type {}\", \"{}\");", t.name, t.name);
+        gen_println(&mut out, &format!("  type {}", t.name));
     }
     for s in &hir.states {
-        let _ = writeln!(
-            out,
-            "    println!(\"  state {} {{ {} }}\", \"{}\", \"{}\");",
-            s.name,
-            s.variants.join(", "),
-            s.name,
-            s.variants.join(", ")
+        gen_println(
+            &mut out,
+            &format!("  state {} {{ {} }}", s.name, s.variants.join(", ")),
         );
     }
     for e in &hir.enums {
-        let _ = writeln!(
-            out,
-            "    println!(\"  enum {} {{ {} }}\", \"{}\", \"{}\");",
-            e.name,
-            e.variants.join(", "),
-            e.name,
-            e.variants.join(", ")
+        gen_println(
+            &mut out,
+            &format!("  enum {} {{ {} }}", e.name, e.variants.join(", ")),
         );
     }
     for s in &hir.schemas {
@@ -169,13 +181,9 @@ pub fn generate_api_printer(hir: &HirProgram) -> String {
             .iter()
             .map(|f| format!("{}: {}", f.name, f.ty))
             .collect();
-        let _ = writeln!(
-            out,
-            "    println!(\"  schema {} {{ {} }}\", \"{}\", \"{}\");",
-            s.entity,
-            fields.join(", "),
-            s.entity,
-            fields.join(", ")
+        gen_println(
+            &mut out,
+            &format!("  schema {} {{ {} }}", s.entity, fields.join(", ")),
         );
     }
     for r in &hir.rules {
@@ -184,13 +192,9 @@ pub fn generate_api_printer(hir: &HirProgram) -> String {
             .iter()
             .map(|p| format!("{}: {}", p.name, p.ty))
             .collect();
-        let _ = writeln!(
-            out,
-            "    println!(\"  rule {}({})\", \"{}\", \"{}\");",
-            r.name,
-            params.join(", "),
-            r.name,
-            params.join(", ")
+        gen_println(
+            &mut out,
+            &format!("  rule {}({})", r.name, params.join(", ")),
         );
     }
     out.push_str("}\n");

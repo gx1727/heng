@@ -32,6 +32,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     let command = args[0].clone();
     idx += 1;
     let mut format = Format::Text;
+    let mut out_dir: Option<String> = None;
     while idx < args.len() && args[idx].starts_with("--") {
         match args[idx].as_str() {
             "--format" => {
@@ -46,6 +47,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 };
                 idx += 1;
             }
+            "--out" => {
+                idx += 1;
+                let v = args.get(idx).ok_or_else(|| "--out 需要取值".to_string())?;
+                out_dir = Some(v.clone());
+                idx += 1;
+            }
             other => return Err(format!("未知选项 '{}'", other)),
         }
     }
@@ -54,7 +61,14 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     match command.as_str() {
         "check" => run_check(&paths, format),
         "contract" => run_contract(&paths, format),
-        other => Err(format!("未知子命令 '{}'，仅支持 check 与 contract", other)),
+        "build" => {
+            let dir = out_dir.unwrap_or_else(|| DEFAULT_OUT_DIR.to_string());
+            run_build(&paths, Path::new(&dir))
+        }
+        other => Err(format!(
+            "未知子命令 '{}'，仅支持 check、contract 与 build",
+            other
+        )),
     }
 }
 
@@ -209,6 +223,60 @@ fn run_contract(paths: &[String], format: Format) -> Result<ExitCode, String> {
     } else {
         Ok(ExitCode::from(0))
     }
+}
+
+const DEFAULT_OUT_DIR: &str = "heng-out";
+
+const PROJECT_CARGO_TOML: &str = r#"[package]
+name = "heng_app"
+version = "0.1.0"
+edition = "2021"
+"#;
+
+const PROJECT_MAIN_RS: &str = r#"mod app;
+
+fn main() {
+    app::print_api();
+}
+"#;
+
+/// `hengc build`：生成 cargo 项目并编译，产出原生可执行文件。
+fn run_build(paths: &[String], out_dir: &Path) -> Result<ExitCode, String> {
+    let programs = load_programs(paths)?;
+    let mut hir = hengc::hir::HirProgram::default();
+    for ast in &programs {
+        let h = hengc::hir::build_hir(ast);
+        hir.types.extend(h.types);
+        hir.schemas.extend(h.schemas);
+        hir.states.extend(h.states);
+        hir.enums.extend(h.enums);
+        hir.rules.extend(h.rules);
+    }
+    let code = hengc::codegen::generate_types(&hir);
+    let printer = hengc::codegen::generate_api_printer(&hir);
+
+    // 写出 cargo 项目（零外部依赖，因此 cargo build 完全离线可用）。
+    std::fs::create_dir_all(out_dir.join("src")).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("Cargo.toml"), PROJECT_CARGO_TOML).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("src/app.rs"), format!("{}\n{}", code, printer))
+        .map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("src/main.rs"), PROJECT_MAIN_RS).map_err(|e| e.to_string())?;
+
+    // 编译。
+    let manifest = out_dir.join("Cargo.toml");
+    let status = std::process::Command::new("cargo")
+        .args(["build", "--manifest-path", manifest.to_str().unwrap_or("")])
+        .status()
+        .map_err(|e| format!("无法启动 cargo: {}", e))?;
+    if !status.success() {
+        eprintln!("hengc: 生成的 Rust 代码编译失败");
+        return Ok(ExitCode::from(1));
+    }
+    println!(
+        "构建完成: {}",
+        out_dir.join("target/debug/heng_app").display()
+    );
+    Ok(ExitCode::from(0))
 }
 
 fn collect_heng_files(dir: &Path) -> Vec<PathBuf> {

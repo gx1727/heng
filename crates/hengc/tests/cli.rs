@@ -80,6 +80,6 @@ fn no_arguments_in_empty_dir_is_usage_error() {
 
 #[test]
 fn unknown_subcommand_is_usage_error() {
-    let out = hengc().arg("build").output().unwrap();
+    let out = hengc().arg("frobnicate").output().unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
