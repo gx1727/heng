@@ -7,6 +7,23 @@
 
 use crate::hir::{HirProgram, HirRule, HirTypeKind};
 
+/// 列出全部契约标记（覆盖率报告用它与测试产物比对）。
+///
+/// 标记形如 `requires qty >= 1` / `transition ReservationStatus.Reserved`，
+/// 与生成测试里的 `// hengc-contract: <标记>` 一一对应。
+pub fn contract_marks(hir: &HirProgram) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in &hir.rules {
+        for req in &r.contract.requires {
+            out.push(format!("requires {}", req.text));
+        }
+        for t in crate::checks::extract::collect_transition_calls(&r.body) {
+            out.push(format!("transition {}", t.target_state));
+        }
+    }
+    out
+}
+
 /// 生成测试文件内容。
 pub fn generate_spec_tests(hir: &HirProgram) -> String {
     let mut out = String::new();
@@ -124,6 +141,7 @@ fn tests_for_rule(hir: &HirProgram, r: &HirRule) -> String {
             slot.1 = bad.to_string();
         }
         let arg_list: Vec<String> = args.iter().map(|(_, v)| v.clone()).collect();
+        out.push_str(&format!("// hengc-contract: requires {}\n", req.text));
         out.push_str(&format!(
             "#[test]\n#[should_panic(expected = \"契约被违反\")]\nfn {}_requires_rejects_out_of_range() {{\n",
             fn_name
