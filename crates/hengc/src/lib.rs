@@ -3,6 +3,7 @@
 pub mod analysis;
 pub mod ast;
 pub mod checks;
+pub mod codegen;
 pub mod diagnostic;
 pub mod expr;
 pub mod hir;
