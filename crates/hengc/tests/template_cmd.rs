@@ -64,21 +64,33 @@ fn generated_template_passes_its_own_checker() {
 }
 
 #[test]
-fn existing_file_is_not_overwritten() {
+fn new_rule_does_not_overwrite_existing_file() {
     let dir = tmp_dir("exists");
-    let f = dir.join("ReserveStock.heng");
-    std::fs::write(&f, "// 已有内容\n").unwrap();
+    let _ = std::fs::write(dir.join("R.heng"), "// 已有内容\n");
     let o = hengc()
-        .args([
-            "new",
-            "rule",
-            "--name",
-            "ReserveStock",
-            "--in",
-            dir.to_str().unwrap(),
-        ])
+        .args(["new", "rule", "--name", "R", "--in", dir.to_str().unwrap()])
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(2));
-    assert_eq!(std::fs::read_to_string(&f).unwrap(), "// 已有内容\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("R.heng")).unwrap(),
+        "// 已有内容\n"
+    );
+}
+
+#[test]
+fn template_lists_existing_project_types() {
+    let dir = tmp_dir("ctx");
+    let _ = std::fs::write(
+        dir.join("base.heng"),
+        "type SkuId = Id<Sku>;\nschema { Sku { id: SkuId; } }\n",
+    );
+    let o = hengc()
+        .args(["new", "rule", "--name", "R", "--in", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let text = std::fs::read_to_string(dir.join("R.heng")).unwrap();
+    assert!(text.contains("type SkuId"), "{}", text);
+    assert!(text.contains("schema Sku"), "{}", text);
 }
