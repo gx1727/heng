@@ -118,7 +118,7 @@ fn check_numeric_operand(
         Some(p) => p.ty.clone(),
         None => return,
     };
-    // 只有「已知但非数值」的类型才报错；未知类型由 E503 负责。
+    // 「已知但非数值」的类型才报错；完全未知的类型由 E503 负责，不重复报。
     if is_builtin_non_numeric(&ty) {
         diags.push(Diagnostic::error(
             codes::E501_TYPE_MISMATCH,
@@ -126,7 +126,7 @@ fn check_numeric_operand(
             line,
             format!("requires 中的 '{}' 是非数值类型，无法做大小比较", name),
         ));
-    } else if type_interval(&ty, ast).is_none() && !is_builtin_numeric(&ty) {
+    } else if type_interval(&ty, ast).is_none() && is_known_type(&ty, ast) {
         diags.push(Diagnostic::error(
             codes::E501_TYPE_MISMATCH,
             &rule.name,
@@ -136,14 +136,14 @@ fn check_numeric_operand(
     }
 }
 
+/// 类型名是否已知（已声明的类型或别名）。
+fn is_known_type(ty: &str, ast: &ProgramAst) -> bool {
+    ast.types.iter().any(|t| t.name == ty)
+}
+
 /// 类型是否是「已知但非数值」的内置类型。
 fn is_builtin_non_numeric(ty: &str) -> bool {
     matches!(ty, "String" | "Bool" | "Bytes" | "Timestamp" | "Duration")
-}
-
-/// 类型是否是内置数值类型。
-fn is_builtin_numeric(ty: &str) -> bool {
-    matches!(ty, "Int" | "UInt" | "Decimal")
 }
 
 /// 收集每个 rule 需要在运行时断言的前提（M2 由后端插入断言）。
@@ -249,6 +249,22 @@ mod tests {
         "#;
         let diags = check_source(src);
         assert!(diags.iter().any(|d| d.code == codes::E503_UNDECLARED_NAME));
+    }
+
+    #[test]
+    fn unknown_param_type_is_reported_once() {
+        let src = r#"
+        rule A(u: Unknown) {
+          contract { requires(u >= 1); }
+          impl @ai {}
+        }
+        "#;
+        let diags = check_source(src);
+        let e503 = diags
+            .iter()
+            .filter(|d| d.code == codes::E503_UNDECLARED_NAME)
+            .count();
+        assert_eq!(e503, 1, "未声明类型应只报一次 E503，得到 {:?}", diags);
     }
 
     #[test]
