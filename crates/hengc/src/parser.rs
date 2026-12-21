@@ -3,6 +3,7 @@
 //! 设计约束：**永不 panic**。遇到无法解析的内容时跳过该片段继续，产出尽可能完整的 AST。
 
 use crate::ast::*;
+use crate::expr::{Arg, BinOp, Block, Expr, MatchArm, MatchBody, OrHandler, Pattern, Stmt, UnOp};
 use crate::lexer::{Token, TokenKind};
 
 pub struct Parser {
@@ -58,6 +59,12 @@ impl Parser {
     fn peek(&self) -> &Token {
         self.tokens
             .get(self.idx)
+            .unwrap_or_else(|| self.eof_token())
+    }
+
+    fn peek_at(&self, offset: usize) -> &Token {
+        self.tokens
+            .get(self.idx + offset)
             .unwrap_or_else(|| self.eof_token())
     }
 
@@ -570,6 +577,455 @@ impl Parser {
             }
         }
         out
+    }
+
+    // ---------- 表达式与语句解析 ----------
+
+    /// 解析一个表达式（最低优先级）。
+    pub fn parse_expr(&mut self) -> Option<Expr> {
+        self.parse_expr_prec(1)
+    }
+
+    /// 按优先级爬升解析表达式。
+    fn parse_expr_prec(&mut self, min_prec: u8) -> Option<Expr> {
+        let mut lhs = self.parse_unary()?;
+        while let Some((op, prec)) = self.peek_binop() {
+            if prec < min_prec {
+                break;
+            }
+            self.bump();
+            let rhs = self.parse_expr_prec(prec + 1)?;
+            lhs = Expr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Some(lhs)
+    }
+
+    /// 查看当前位置是否为二元运算符。
+    fn peek_binop(&self) -> Option<(BinOp, u8)> {
+        match &self.peek().kind {
+            TokenKind::OrOr => Some((BinOp::Or, 1)),
+            TokenKind::AndAnd => Some((BinOp::And, 2)),
+            TokenKind::EqEq => Some((BinOp::Eq, 3)),
+            TokenKind::Ne => Some((BinOp::Ne, 3)),
+            TokenKind::Lt => Some((BinOp::Lt, 4)),
+            TokenKind::Le => Some((BinOp::Le, 4)),
+            TokenKind::Gt => Some((BinOp::Gt, 4)),
+            TokenKind::Ge => Some((BinOp::Ge, 4)),
+            TokenKind::Plus => Some((BinOp::Add, 5)),
+            TokenKind::Minus => Some((BinOp::Sub, 5)),
+            TokenKind::Star => Some((BinOp::Mul, 6)),
+            TokenKind::Slash => Some((BinOp::Div, 6)),
+            TokenKind::Percent => Some((BinOp::Rem, 6)),
+            _ => None,
+        }
+    }
+
+    /// 解析一元表达式与后缀（调用、字段访问）。
+    fn parse_unary(&mut self) -> Option<Expr> {
+        let mut expr = match &self.peek().kind {
+            TokenKind::Minus => {
+                self.bump();
+                let operand = self.parse_unary()?;
+                Expr::Unary {
+                    op: UnOp::Neg,
+                    operand: Box::new(operand),
+                }
+            }
+            TokenKind::Bang => {
+                self.bump();
+                let operand = self.parse_unary()?;
+                Expr::Unary {
+                    op: UnOp::Not,
+                    operand: Box::new(operand),
+                }
+            }
+            _ => self.parse_primary()?,
+        };
+        // 后缀循环
+        loop {
+            match self.peek().kind {
+                TokenKind::Dot => {
+                    self.bump();
+                    let (name, _) = self.expect_ident()?;
+                    if matches!(self.peek().kind, TokenKind::LParen) {
+                        let args = self.parse_call_args()?;
+                        expr = Expr::MethodCall {
+                            receiver: Box::new(expr),
+                            method: name,
+                            args,
+                        };
+                    } else {
+                        expr = Expr::Field {
+                            base: Box::new(expr),
+                            name,
+                        };
+                    }
+                }
+                TokenKind::LParen => {
+                    let args = self.parse_call_args()?;
+                    expr = Expr::Call {
+                        callee: Box::new(expr),
+                        args,
+                    };
+                }
+                _ => break,
+            }
+        }
+        Some(expr)
+    }
+
+    /// 解析调用实参列表（不含外层括号）。
+    fn parse_call_args(&mut self) -> Option<Vec<Arg>> {
+        self.bump(); // `(`
+        let mut args = Vec::new();
+        loop {
+            match self.peek().kind {
+                TokenKind::RParen => {
+                    self.bump();
+                    break;
+                }
+                TokenKind::Eof => break,
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                _ => {
+                    // 具名实参：`name: value`
+                    if matches!(&self.peek().kind, TokenKind::Ident(_))
+                        && matches!(self.peek_at(1).kind, TokenKind::Colon)
+                    {
+                        let (name, _) = self.expect_ident()?;
+                        self.bump(); // `:`
+                        let value = self.parse_expr()?;
+                        args.push(Arg::Named { name, value });
+                    } else {
+                        let value = self.parse_expr()?;
+                        args.push(Arg::Positional(value));
+                    }
+                }
+            }
+        }
+        Some(args)
+    }
+
+    /// 解析基本表达式（字面量、标识符、路径、括号、match、if、块）。
+    fn parse_primary(&mut self) -> Option<Expr> {
+        match self.peek().kind {
+            TokenKind::NumberLit(ref s) => {
+                let s = s.clone();
+                self.bump();
+                Some(Expr::IntLiteral(s.parse::<i64>().ok()?))
+            }
+            TokenKind::StringLit(ref s) => {
+                let s = s.clone();
+                self.bump();
+                Some(Expr::StringLiteral(s))
+            }
+            TokenKind::LParen => {
+                self.bump();
+                let e = self.parse_expr()?;
+                if matches!(self.peek().kind, TokenKind::RParen) {
+                    self.bump();
+                }
+                Some(e)
+            }
+            TokenKind::LBrace => {
+                let block = self.parse_block()?;
+                Some(Expr::Block { stmts: block.stmts })
+            }
+            TokenKind::Ident(ref name) => {
+                let name = name.clone();
+                match name.as_str() {
+                    "true" => {
+                        self.bump();
+                        return Some(Expr::BoolLiteral(true));
+                    }
+                    "false" => {
+                        self.bump();
+                        return Some(Expr::BoolLiteral(false));
+                    }
+                    "match" => return self.parse_match_expr(),
+                    "if" => return self.parse_if_expr(),
+                    _ => {}
+                }
+                self.bump();
+                // 路径 vs 字段访问：按大小写约定区分。
+                // - 大写开头（类型/枚举变体/构造器）：`ReservationStatus.Reserved` 是路径；
+                // - 小写开头（局部变量）：`sku.available_qty` 是字段访问。
+                let is_path_root = name
+                    .chars()
+                    .next()
+                    .map(|c| c.is_uppercase())
+                    .unwrap_or(false);
+                if is_path_root
+                    && matches!(self.peek().kind, TokenKind::Dot)
+                    && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+                {
+                    let mut segments = vec![name.clone()];
+                    while matches!(self.peek().kind, TokenKind::Dot)
+                        && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+                        && !matches!(self.peek_at(2).kind, TokenKind::LParen)
+                    {
+                        self.bump();
+                        let (seg, _) = self.expect_ident()?;
+                        segments.push(seg);
+                    }
+                    return Some(Expr::Path { segments });
+                }
+                if is_path_root {
+                    return Some(Expr::Path {
+                        segments: vec![name.clone()],
+                    });
+                }
+                Some(Expr::Ident(name))
+            }
+            _ => None,
+        }
+    }
+
+    /// 解析 `match (scrutinee) { pattern => body, ... }`。
+    fn parse_match_expr(&mut self) -> Option<Expr> {
+        self.bump(); // `match`
+        let scrutinee = self.parse_expr()?;
+        let body = self.collect_brace_block()?;
+        let mut arms = Vec::new();
+        let mut sub = Parser::new(body);
+        while !matches!(sub.peek().kind, TokenKind::Eof) {
+            let pattern = sub.parse_pattern()?;
+            if matches!(sub.peek().kind, TokenKind::Arrow) {
+                sub.bump();
+            }
+            // 分支体既可能是表达式（`Some(s) => s`），也可能是语句（`None => return Err(...)`）。
+            let arm_body = match sub.parse_stmt()? {
+                Stmt::Expr { expr, .. } => MatchBody::Expr(expr),
+                other => MatchBody::Stmt(other),
+            };
+            arms.push(MatchArm {
+                pattern,
+                body: arm_body,
+            });
+            if matches!(sub.peek().kind, TokenKind::Comma) {
+                sub.bump();
+            }
+        }
+        Some(Expr::Match {
+            scrutinee: Box::new(scrutinee),
+            arms,
+        })
+    }
+
+    /// 解析模式。
+    fn parse_pattern(&mut self) -> Option<Pattern> {
+        match &self.peek().kind {
+            TokenKind::Ident(ref s) if s == "_" => {
+                self.bump();
+                Some(Pattern::Wildcard)
+            }
+            TokenKind::Ident(ref s) => {
+                let name = s.clone();
+                self.bump();
+                if matches!(self.peek().kind, TokenKind::LParen) {
+                    self.bump();
+                    let mut binding = None;
+                    if matches!(&self.peek().kind, TokenKind::Ident(ref s) if s != "None") {
+                        let (b, _) = self.expect_ident()?;
+                        binding = Some(b);
+                    }
+                    if matches!(self.peek().kind, TokenKind::RParen) {
+                        self.bump();
+                    }
+                    Some(Pattern::Variant {
+                        path: vec![name],
+                        binding,
+                    })
+                } else if name == "None" {
+                    Some(Pattern::Variant {
+                        path: vec![name],
+                        binding: None,
+                    })
+                } else {
+                    Some(Pattern::Binding(name))
+                }
+            }
+            TokenKind::NumberLit(ref s) => {
+                let s = s.clone();
+                self.bump();
+                Some(Pattern::IntLiteral(s.parse::<i64>().ok()?))
+            }
+            _ => None,
+        }
+    }
+
+    /// 解析 `if cond { .. } else { .. }` 表达式。
+    fn parse_if_expr(&mut self) -> Option<Expr> {
+        self.bump(); // `if`
+        let cond = self.parse_expr()?;
+        let then_branch = self.parse_block()?;
+        let mut else_branch = None;
+        if self.at_ident("else") {
+            self.bump();
+            let b = self.parse_block()?;
+            else_branch = Some(Box::new(Expr::Block { stmts: b.stmts }));
+        }
+        Some(Expr::If {
+            cond: Box::new(cond),
+            then_branch: Box::new(Expr::Block {
+                stmts: then_branch.stmts,
+            }),
+            else_branch,
+        })
+    }
+
+    // ---------- 语句解析 ----------
+
+    /// 解析 `{ ... }` 语句块。
+    pub fn parse_block(&mut self) -> Option<Block> {
+        let tokens = self.collect_brace_block()?;
+        Some(Block {
+            stmts: self.parse_stmt_list(tokens),
+        })
+    }
+
+    /// 解析一串 token 为语句序列。
+    pub fn parse_stmt_list(&mut self, tokens: Vec<Token>) -> Vec<Stmt> {
+        let mut sub = Parser::new(tokens);
+        let mut out = Vec::new();
+        while !matches!(sub.peek().kind, TokenKind::Eof) {
+            match sub.parse_stmt() {
+                Some(s) => out.push(s),
+                None => {
+                    // 无法解析：跳过一个 token，避免死循环。
+                    sub.bump();
+                }
+            }
+        }
+        out
+    }
+
+    /// 解析一条语句。
+    pub fn parse_stmt(&mut self) -> Option<Stmt> {
+        let line = self.peek().line;
+        match &self.peek().kind {
+            TokenKind::Ident(kw) => {
+                let kw = kw.clone();
+                match kw.as_str() {
+                    "let" => {
+                        self.bump();
+                        let (name, _) = self.expect_ident()?;
+                        let mut ty = None;
+                        if matches!(self.peek().kind, TokenKind::Colon) {
+                            self.bump();
+                            ty = Some(self.read_type_text());
+                        }
+                        if matches!(self.peek().kind, TokenKind::Equals) {
+                            self.bump();
+                        }
+                        let init = self.parse_expr()?;
+                        if matches!(self.peek().kind, TokenKind::Semi) {
+                            self.bump();
+                        }
+                        Some(Stmt::Let {
+                            name,
+                            ty,
+                            init,
+                            line,
+                        })
+                    }
+                    "return" => {
+                        self.bump();
+                        let mut value = None;
+                        if !matches!(
+                            self.peek().kind,
+                            TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+                        ) {
+                            value = Some(self.parse_expr()?);
+                        }
+                        if matches!(self.peek().kind, TokenKind::Semi) {
+                            self.bump();
+                        }
+                        Some(Stmt::Return { value, line })
+                    }
+                    "raise" => {
+                        self.bump();
+                        let error = self.parse_expr()?;
+                        if matches!(self.peek().kind, TokenKind::Semi) {
+                            self.bump();
+                        }
+                        Some(Stmt::Raise { error, line })
+                    }
+                    "transaction" => {
+                        self.bump();
+                        let body_tokens = self.collect_brace_block()?;
+                        let body = self.parse_stmt_list(body_tokens);
+                        let mut on_abort = None;
+                        if self.at_ident("on_abort") {
+                            self.bump();
+                            // `on_abort(err)` 的参数
+                            if matches!(self.peek().kind, TokenKind::LParen) {
+                                self.bump();
+                                let mut depth = 1;
+                                while depth > 0 {
+                                    match self.peek().kind {
+                                        TokenKind::LParen => {
+                                            depth += 1;
+                                            self.bump();
+                                        }
+                                        TokenKind::RParen => {
+                                            depth -= 1;
+                                            self.bump();
+                                        }
+                                        TokenKind::Eof => break,
+                                        _ => {
+                                            self.bump();
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(b) = self.parse_block() {
+                                on_abort = Some(b);
+                            }
+                        }
+                        Some(Stmt::Transaction {
+                            body,
+                            on_abort,
+                            line,
+                        })
+                    }
+                    _ => self.parse_expr_stmt(line),
+                }
+            }
+            _ => self.parse_expr_stmt(line),
+        }
+    }
+
+    /// 解析表达式语句（含 `or` 处理）。
+    fn parse_expr_stmt(&mut self, line: usize) -> Option<Stmt> {
+        let mut expr = self.parse_expr()?;
+        // `expr or raise E` / `expr or { ... }`
+        if self.at_ident("or") {
+            self.bump();
+            let handler = if self.at_ident("raise") {
+                self.bump();
+                let error = self.parse_expr()?;
+                OrHandler::Raise {
+                    error: Box::new(error),
+                }
+            } else {
+                let b = self.parse_block()?;
+                OrHandler::Block(b)
+            };
+            expr = Expr::Or {
+                expr: Box::new(expr),
+                handler,
+            };
+        }
+        if matches!(self.peek().kind, TokenKind::Semi) {
+            self.bump();
+        }
+        Some(Stmt::Expr { expr, line })
     }
 
     /// 读取类型文本，支持 `Option<Sku>`、`Result<A, B>`、`Id<Sku>` 等。
@@ -1934,5 +2390,83 @@ mod requires_tests {
         let c = ast.rules[0].contract.as_ref().unwrap();
         assert!(c.requires[0].comparison.is_none());
         assert_eq!(c.requires[0].text, "is_valid(qty)");
+    }
+}
+
+#[cfg(test)]
+mod expr_tests {
+    use super::*;
+    use crate::lexer::Lexer;
+
+    fn parse_expr_of(src: &str) -> Expr {
+        let mut p = Parser::new(Lexer::new(src).tokenize());
+        p.parse_expr().expect("应解析出表达式")
+    }
+
+    #[test]
+    fn parses_arithmetic_with_precedence() {
+        let e = parse_expr_of("1 + 2 * 3");
+        // 期望 1 + (2 * 3)
+        match e {
+            Expr::Binary { op, lhs, rhs } => {
+                assert_eq!(op, BinOp::Add);
+                assert!(matches!(*lhs, Expr::IntLiteral(1)));
+                assert!(matches!(*rhs, Expr::Binary { op: BinOp::Mul, .. }));
+            }
+            other => panic!("期望 Binary, 得到 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_field_and_method_call() {
+        let e = parse_expr_of("sku.available_qty.checked_sub(qty)");
+        match e {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                assert_eq!(method, "checked_sub");
+                assert_eq!(args.len(), 1);
+                assert!(matches!(*receiver, Expr::Field { .. }));
+            }
+            other => panic!("期望 MethodCall, 得到 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_named_arguments() {
+        let e = parse_expr_of("f(a, key: v)");
+        match e {
+            Expr::Call { args, .. } => {
+                assert_eq!(args.len(), 2);
+                match &args[1] {
+                    Arg::Named { name, .. } => assert_eq!(name, "key"),
+                    other => panic!("期望具名实参, 得到 {:?}", other),
+                }
+            }
+            other => panic!("期望 Call, 得到 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_path_with_multiple_segments() {
+        let e = parse_expr_of("ReservationStatus.Reserved");
+        assert_eq!(
+            e.path(),
+            Some(&["ReservationStatus".to_string(), "Reserved".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn parses_unary_minus_on_literal() {
+        let e = parse_expr_of("-1");
+        match e {
+            Expr::Unary { op, operand } => {
+                assert_eq!(op, UnOp::Neg);
+                assert!(matches!(*operand, Expr::IntLiteral(1)));
+            }
+            other => panic!("期望 Unary, 得到 {:?}", other),
+        }
     }
 }
