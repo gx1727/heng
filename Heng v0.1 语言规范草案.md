@@ -159,6 +159,10 @@ rule ReserveStock(
 
 - **`*_after` 快照来源：** `ensures` 中的 `*_after` 由编译器从 `effects` 声明的写操作**参数合成**——写操作的最终参数即该字段的 after 值（例如 `db.Sku.set_available(available_qty: next_qty)` ⇒ `sku_after.available_qty == next_qty`）。引用了没有写操作支撑的 after 值将报 `E405`；引用的字段无法由写调用参数合成时报 `E401`。
 
+- **精炼类型是值域保证：** 若参数类型为 `Int(min: 1)`，则被调方可假设该参数 `≥ 1`，调用方有义务传入满足该区间的值。据此，`requires` 中被类型区间**完全蕴含**的前提是冗余的（`W104`），与类型区间**矛盾**的前提永不成立（`E404`），其余前提需在入口做运行时断言。
+
+- **类型与 requires 的分工：** 精炼类型表达**全域不变量**（任何该类型的值都满足）；`requires` 表达**本次调用的额外前提**（在入口做运行时断言）。二者共存不矛盾。静态无法判定的前提由运行时断言兜底，并由 Spec-to-Test 生成用例覆盖。
+
 - **检查时机分层：** 静态可判定的是单值精炼类型（常量字面量）、`effects` 白名单、状态跃迁合法性、事务结构与幂等结构；依赖运行时数据的跨对象不变量（`checks`、含 `*_before`/`*_after` 比较的 `ensures`）在运行期断言，并由 Spec-to-Test 生成用例覆盖。
     
 
@@ -171,9 +175,11 @@ rule ReserveStock(
 |`E201_UNDECLARED_EFFECT`|`ERROR`|`impl` / `transaction` 调用了 `effects` 白名单外的读/写操作或 Outbox 事件|在 `effects` 中显式声明对应读/写/事件能力|
 |`**E202_EFFECT_SCOPE_EXCEEDED**`|`ERROR`|出现 `all` / `many` 等可能超出单行写范围的操作|收敛为精确主键与单行/受控范围操作|
 |`W103_MISSING_ENSURES`|`WARN`|rule 声明了 `write` 效果但 `contract` 缺少 `ensures`|补写写后不变量，让契约覆盖数据变更|
+|`W104_REQUIRES_REDUNDANT`|`WARN`|`requires` 前提已被参数类型的取值范围完全蕴含，是冗余前提|删除冗余前提，或改用更强的精炼类型约束|
 |`E401_CONTRACT_UNVERIFIABLE`|`ERROR`|`ensures` 引用的 `*_after.field` 无法由写调用参数合成，或失败路径未保持 `*_before` 快照|对齐写操作参数与 after 引用；在失败分支保留 `*_before` 约束|
 |`E402_CONTEXT_SIDE_EFFECT`|`ERROR`|`context` 中出现写/初始化类操作|上下文只做只读快照，副作用移到 `impl` 的 `transaction` 内|
 |`E403_IDEMPOTENCY_ORDER`|`ERROR`|`idempotency` 声明晚于 `context`、缺少 `key`、`key` 字段不在函数签名中，或 `replay` 策略非法|把 `idempotency` 提前声明，补齐签名内 key 字段与 `replay: return_previous_result`|
+|`E404_REQUIRES_UNSATISFIABLE`|`ERROR`|`requires` 前提与参数类型的取值范围矛盾，该前提永不成立|修正前提或放宽类型约束|
 |`E405_AFTER_SNAPSHOT_MISSING`|`ERROR`|`ensures` 引用的 `*_after` 没有对应的写操作，after 值无从合成|在 `impl` 中补上对应写操作，或删除该 `ensures`|
 |`E501_TYPE_MISMATCH`|`ERROR`|类型别名指向未知类型|修正别名目标或补齐类型声明|
 |`E502_REFINEMENT_VIOLATION`|`ERROR`|字面量默认值违反精炼类型约束|修正字面量或放宽 refinement 约束|

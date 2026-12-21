@@ -51,3 +51,9 @@ fn e405_example_reports_missing_after_snapshot() {
 fn malformed_example_does_not_panic() {
     let _ = check_source(&example("malformed.heng"));
 }
+
+#[test]
+fn e404_example_reports_unsatisfiable_requires() {
+    assert!(codes_in("e404_unsatisfiable_requires.heng")
+        .contains(&codes::E404_REQUIRES_UNSATISFIABLE.to_string()));
+}

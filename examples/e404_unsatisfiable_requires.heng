@@ -1,0 +1,8 @@
+type Qty = Int(min: 0);
+
+rule ImpossiblePrecondition(qty: Qty) {
+  contract {
+    requires(qty <= -1);
+  }
+  impl @ai {}
+}
