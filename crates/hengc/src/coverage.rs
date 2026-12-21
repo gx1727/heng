@@ -3,6 +3,8 @@
 //! v0.1 只静态判定**写操作是否被 ensures 覆盖**；requires 与跃迁的覆盖率
 //! 需要测试产物信息，暂记为「待覆盖」——**不谎报覆盖率**。
 
+use std::collections::HashSet;
+
 use crate::hir::{HirProgram, HirRule};
 
 /// 一条写操作的覆盖情况。
@@ -20,16 +22,35 @@ pub struct RuleCoverage {
     pub rule: String,
     pub writes: Vec<WriteCoverage>,
     pub requires_total: usize,
+    pub requires_covered: usize,
     pub transitions_total: usize,
+    pub transitions_covered: usize,
+    /// 未被测试覆盖的契约项（可直接照着补用例）。
+    pub uncovered: Vec<String>,
     pub gaps: Vec<String>,
 }
 
-/// 计算覆盖率。
-pub fn compute_coverage(hir: &HirProgram) -> Vec<RuleCoverage> {
-    hir.rules.iter().map(coverage_of_rule).collect()
+/// 从测试源码里提取被覆盖的契约标记。
+pub fn covered_marks(test_source: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for line in test_source.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("// hengc-contract:") {
+            out.insert(rest.trim().to_string());
+        }
+    }
+    out
 }
 
-fn coverage_of_rule(r: &HirRule) -> RuleCoverage {
+/// 计算覆盖率。`covered` 是从真实测试产物里提取到的契约标记集合。
+pub fn compute_coverage(hir: &HirProgram, covered: &HashSet<String>) -> Vec<RuleCoverage> {
+    hir.rules
+        .iter()
+        .map(|r| coverage_of_rule(r, covered))
+        .collect()
+}
+
+fn coverage_of_rule(r: &HirRule, covered: &HashSet<String>) -> RuleCoverage {
     let mut writes = Vec::new();
     let mut gaps = Vec::new();
 
@@ -78,18 +99,45 @@ fn coverage_of_rule(r: &HirRule) -> RuleCoverage {
         }
     }
 
+    // requires 与跃迁的覆盖率来自真实测试产物。
+    let mut requires_covered = 0usize;
+    let mut uncovered: Vec<String> = Vec::new();
+    for req in &r.contract.requires {
+        let mark = format!("requires {}", req.text);
+        if covered.contains(&mark) {
+            requires_covered += 1;
+        } else {
+            uncovered.push(format!(
+                "requires({}) 未被测试覆盖 —— 补一个用例：// hengc-contract: {}",
+                req.text, mark
+            ));
+        }
+    }
+    let transitions = crate::checks::extract::collect_transition_calls(&r.body);
+    let mut transitions_covered = 0usize;
+    for t in &transitions {
+        let mark = format!("transition {}", t.target_state);
+        if covered.contains(&mark) {
+            transitions_covered += 1;
+        } else {
+            uncovered.push(format!(
+                "状态跃迁 {} 未被测试覆盖 —— 补一个用例：// hengc-contract: {}",
+                t.target_state, mark
+            ));
+        }
+    }
     let requires_total = r.contract.requires.len();
-    let transitions_total = crate::checks::extract::collect_transition_calls(&r.body).len();
-    if requires_total > 0 {
+    let transitions_total = transitions.len();
+    if requires_total > requires_covered {
         gaps.push(format!(
-            "{} 条 requires 尚未被 Spec-to-Test 覆盖",
-            requires_total
+            "{} 条 requires 尚未被测试覆盖",
+            requires_total - requires_covered
         ));
     }
-    if transitions_total > 0 {
+    if transitions_total > transitions_covered {
         gaps.push(format!(
-            "{} 处状态跃迁尚未被 Spec-to-Test 覆盖",
-            transitions_total
+            "{} 处状态跃迁尚未被测试覆盖",
+            transitions_total - transitions_covered
         ));
     }
 
@@ -97,14 +145,17 @@ fn coverage_of_rule(r: &HirRule) -> RuleCoverage {
         rule: r.name.clone(),
         writes,
         requires_total,
+        requires_covered,
         transitions_total,
+        transitions_covered,
+        uncovered,
         gaps,
     }
 }
 
 /// 生成报告文本（`text` 或 `json`）。
-pub fn coverage_report(hir: &HirProgram, format: &str) -> String {
-    let coverages = compute_coverage(hir);
+pub fn coverage_report(hir: &HirProgram, covered: &HashSet<String>, format: &str) -> String {
+    let coverages = compute_coverage(hir, covered);
     let gaps: Vec<&str> = coverages
         .iter()
         .flat_map(|c| c.gaps.iter().map(|g| g.as_str()))
@@ -129,7 +180,10 @@ pub fn coverage_report(hir: &HirProgram, format: &str) -> String {
                     "rule": c.rule,
                     "writes": writes,
                     "requires_total": c.requires_total,
+                    "requires_covered": c.requires_covered,
                     "transitions_total": c.transitions_total,
+                    "transitions_covered": c.transitions_covered,
+                    "uncovered": c.uncovered,
                     "gaps": c.gaps,
                 })
             })
@@ -154,6 +208,13 @@ pub fn coverage_report(hir: &HirProgram, format: &str) -> String {
                 w.method,
                 w.note
             ));
+        }
+        out.push_str(&format!(
+            "  requires: {}/{} 已覆盖，跃迁: {}/{} 已覆盖\n",
+            c.requires_covered, c.requires_total, c.transitions_covered, c.transitions_total
+        ));
+        for u in &c.uncovered {
+            out.push_str(&format!("  [未覆盖] {}\n", u));
         }
         if c.gaps.is_empty() {
             out.push_str("  （无缺口）\n");
@@ -186,7 +247,7 @@ mod tests {
                effects { write(db.Sku, by: sku_id); }
                impl @ai { db.Sku.set_x(id: sku_id); }
              }");
-        let c = compute_coverage(&h);
+        let c = compute_coverage(&h, &HashSet::new());
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].writes.len(), 1);
         assert!(!c[0].writes[0].covered);
@@ -203,7 +264,7 @@ mod tests {
                effects { write(db.Sku, by: sku_id); }
                impl @ai { db.Sku.set_qty(id: sku_id, qty: 1); }
              }");
-        let c = compute_coverage(&h);
+        let c = compute_coverage(&h, &HashSet::new());
         assert_eq!(c[0].writes.len(), 1);
         assert!(c[0].writes[0].covered, "{:?}", c[0].gaps);
     }
@@ -216,7 +277,14 @@ mod tests {
                effects { write(db.Sku, by: sku_id); }
                impl @ai { db.Sku.set_x(id: sku_id); }
              }");
-        assert_eq!(coverage_report(&h, "text"), coverage_report(&h, "text"));
-        assert_eq!(coverage_report(&h, "json"), coverage_report(&h, "json"));
+        let empty = HashSet::new();
+        assert_eq!(
+            coverage_report(&h, &empty, "text"),
+            coverage_report(&h, &empty, "text")
+        );
+        assert_eq!(
+            coverage_report(&h, &empty, "json"),
+            coverage_report(&h, &empty, "json")
+        );
     }
 }

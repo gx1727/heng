@@ -46,6 +46,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut format = Format::Text;
     let mut out_dir: Option<String> = None;
     let mut db_mode: Option<String> = None;
+    let mut tests_path: Option<String> = None;
     let mut rule_name: Option<String> = None;
     let mut rule_in: Option<String> = None;
     while idx < args.len() && args[idx].starts_with("--") {
@@ -66,6 +67,14 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 idx += 1;
                 let v = args.get(idx).ok_or_else(|| "--out 需要取值".to_string())?;
                 out_dir = Some(v.clone());
+                idx += 1;
+            }
+            "--tests" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--tests 需要取值".to_string())?;
+                tests_path = Some(v.clone());
                 idx += 1;
             }
             "--name" => {
@@ -167,7 +176,16 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 Format::Json => "json",
                 Format::Text => "text",
             };
-            print!("{}", hengc::coverage::coverage_report(&hir, fmt));
+            // --tests 提供真实测试产物 → 覆盖率才是真的。
+            let covered = match &tests_path {
+                Some(p) => {
+                    let src = std::fs::read_to_string(p)
+                        .map_err(|e| format!("读取 {} 失败: {}", p, e))?;
+                    hengc::coverage::covered_marks(&src)
+                }
+                None => std::collections::HashSet::new(),
+            };
+            print!("{}", hengc::coverage::coverage_report(&hir, &covered, fmt));
             Ok(ExitCode::from(0))
         }
         "build" => {
