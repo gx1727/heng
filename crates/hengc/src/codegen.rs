@@ -163,6 +163,19 @@ pub struct CodegenCtx<'a> {
     pub param_types: std::collections::HashMap<String, String>,
     /// rule 的错误类型（`Result<T, E>` 的 `E`）；没有则为空串。
     pub error_type: String,
+    /// context 绑定名（这些是 `Option<T>`，字段访问需要先解包）。
+    pub option_bindings: std::collections::HashSet<String>,
+}
+
+/// 从 rule 的返回类型中取出 Ok 类型（`Result<T, E>` → `T`）。
+pub fn ok_type_of(hir: &HirProgram, r: &HirRule) -> Option<String> {
+    let rt = r.return_type.as_ref()?;
+    if !rt.starts_with("Result<") {
+        return None;
+    }
+    let inner = &rt["Result<".len()..rt.len().saturating_sub(1)];
+    let (ok, _err) = inner.split_once(',')?;
+    Some(rust_type_name(hir, ok.trim()))
 }
 
 /// 从 rule 的返回类型中取出错误类型（`Result<T, E>` → `E`）。
@@ -468,7 +481,16 @@ pub fn gen_expr(ctx: &CodegenCtx, expr: &Expr) -> String {
         Expr::BoolLiteral(b) => b.to_string(),
         Expr::Ident(s) => s.clone(),
         Expr::Path { segments } => rust_path(segments),
-        Expr::Field { base, name } => format!("{}.{}", gen_expr(ctx, base), name),
+        Expr::Field { base, name } => {
+            // context 绑定是 `Option<T>`，字段访问需要先解包。
+            let base_text = match &**base {
+                Expr::Ident(id) if ctx.option_bindings.contains(id) => {
+                    format!("{}.as_ref().unwrap()", id)
+                }
+                _ => gen_expr(ctx, base),
+            };
+            format!("{}.{}", base_text, name)
+        }
         Expr::Call { callee, args } => {
             let a: Vec<String> = args
                 .iter()
@@ -611,7 +633,19 @@ pub fn gen_stmt(ctx: &CodegenCtx, stmt: &Stmt, indent: usize) -> String {
             ),
             None => format!("{}let {} = {};\n", pad, name, gen_expr(ctx, init)),
         },
-        Stmt::Expr { expr, .. } => format!("{}{};\n", pad, gen_expr(ctx, expr)),
+        Stmt::Expr { expr, .. } => {
+            // db 调用的 Result 若被直接丢弃，错误会被静默吞掉——显式提示。
+            if is_db_call(expr) {
+                format!(
+                    "{}// 警告: db 调用的错误未被处理（建议用 `or raise`）\n{}let _ = {};\n",
+                    pad,
+                    pad,
+                    gen_expr(ctx, expr)
+                )
+            } else {
+                format!("{}{};\n", pad, gen_expr(ctx, expr))
+            }
+        }
         Stmt::Return { value, .. } => match value {
             Some(v) => format!("{}return {};\n", pad, gen_expr(ctx, v)),
             None => format!("{}return;\n", pad),
@@ -660,6 +694,7 @@ fn gen_transaction(
     } else {
         ctx.error_type.clone()
     };
+    out.push_str(&format!("{}ctx.begin();\n", pad));
     out.push_str(&format!(
         "{}let tx_result: Result<(), {}> = (|| {{\n",
         pad, err_ty
@@ -1051,6 +1086,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     out.push_str(
         "    pub fn transition<T: PartialEq + Copy + std::fmt::Debug>(&mut self, cur: T, next: T, expected_version: Option<i64>) -> Result<(), ()> { let _ = (cur, next, expected_version); Ok(()) }\n",
     );
+    out.push_str("    pub fn begin(&mut self) { let _ = self.backend.borrow_mut().begin(); }\n");
     out.push_str("    pub fn commit(&mut self) { let _ = self.backend.borrow_mut().commit(); }\n");
     out.push_str(
         "    pub fn rollback(&mut self) { let _ = self.backend.borrow_mut().rollback(); }\n",
@@ -1083,6 +1119,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
             .map(|p| (p.name.clone(), p.ty.clone()))
             .collect(),
         error_type: error_type_of(hir, r),
+        option_bindings: r.context.iter().map(|c| c.name.clone()).collect(),
     };
 
     // ---- requires 断言（仅 Runtime 类需要运行时断言）----
@@ -1183,7 +1220,14 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
         }
         None => {
             if ret != "()" {
-                out.push_str("    todo!()\n");
+                // 函数体没有以 return 结尾：按返回类型给出零值（前端可另行提示）。
+                match ok_type_of(hir, r) {
+                    Some(t) => {
+                        out.push_str("    // 警告: rule 未显式返回，生成零值\n");
+                        let _ = writeln!(out, "    Ok({})", zero_value(hir, &t));
+                    }
+                    None => out.push_str("    todo!()\n"),
+                }
             }
         }
     }
@@ -1303,6 +1347,7 @@ fn rewrite_ensures(hir: &HirProgram, r: &HirRule, text: &str) -> Option<String> 
             .map(|p| (p.name.clone(), p.ty.clone()))
             .collect(),
         error_type: error_type_of(hir, r),
+        option_bindings: r.context.iter().map(|c| c.name.clone()).collect(),
     };
     Some(gen_expr(&ctx, &expr))
 }
@@ -1571,6 +1616,7 @@ mod tests {
             rule_name: "R".to_string(),
             param_types: std::collections::HashMap::new(),
             error_type: String::new(),
+            option_bindings: std::collections::HashSet::new(),
         };
         let e = Expr::Path {
             segments: vec!["ReservationStatus".into(), "Reserved".into()],
@@ -1586,6 +1632,7 @@ mod tests {
             rule_name: "R".to_string(),
             param_types: std::collections::HashMap::new(),
             error_type: String::new(),
+            option_bindings: std::collections::HashSet::new(),
         };
         let e = Expr::Binary {
             op: crate::expr::BinOp::Ge,
@@ -1604,6 +1651,7 @@ mod tests {
             rule_name: "R".to_string(),
             param_types: std::collections::HashMap::new(),
             error_type: String::new(),
+            option_bindings: std::collections::HashSet::new(),
         };
         let s = Stmt::Let {
             name: "next_qty".into(),
