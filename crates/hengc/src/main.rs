@@ -233,10 +233,14 @@ version = "0.1.0"
 edition = "2021"
 "#;
 
-const PROJECT_MAIN_RS: &str = r#"mod app;
+const PROJECT_MAIN_RS: &str = r#"#![allow(dead_code, unused_variables, unused_mut)]
+
+mod app;
+mod runtime;
 
 fn main() {
     app::print_api();
+    app::run_demo();
 }
 "#;
 
@@ -254,12 +258,22 @@ fn run_build(paths: &[String], out_dir: &Path) -> Result<ExitCode, String> {
     }
     let code = hengc::codegen::generate_types(&hir);
     let printer = hengc::codegen::generate_api_printer(&hir);
+    let rules = hengc::codegen::generate_rules(&hir);
+    let entry = hengc::codegen::generate_entry(&hir);
 
     // 写出 cargo 项目（零外部依赖，因此 cargo build 完全离线可用）。
     std::fs::create_dir_all(out_dir.join("src")).map_err(|e| e.to_string())?;
     std::fs::write(out_dir.join("Cargo.toml"), PROJECT_CARGO_TOML).map_err(|e| e.to_string())?;
-    std::fs::write(out_dir.join("src/app.rs"), format!("{}\n{}", code, printer))
-        .map_err(|e| e.to_string())?;
+    std::fs::write(
+        out_dir.join("src/runtime.rs"),
+        hengc::codegen::RUNTIME_SOURCE,
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        out_dir.join("src/app.rs"),
+        format!("{}\n{}\n{}\n{}", code, printer, rules, entry),
+    )
+    .map_err(|e| e.to_string())?;
     std::fs::write(out_dir.join("src/main.rs"), PROJECT_MAIN_RS).map_err(|e| e.to_string())?;
 
     // 编译。

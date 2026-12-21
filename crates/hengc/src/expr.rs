@@ -169,6 +169,8 @@ pub enum Stmt {
     Transaction {
         body: Vec<Stmt>,
         on_abort: Option<Block>,
+        /// `on_abort(...)` 的参数名（错误值绑定名）。
+        on_abort_param: Option<String>,
         line: usize,
     },
 }

@@ -96,6 +96,10 @@ pub struct HirContextBinding {
     pub name: String,
     pub entity: Option<String>,
     pub ty: Option<String>,
+    /// 读取调用的方法名（`get` 等）。
+    pub method: Option<String>,
+    /// 读取调用的实参（名 → 表达式文本）。
+    pub args: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +188,8 @@ pub fn build_hir(ast: &ProgramAst) -> HirProgram {
                     name: c.name.clone(),
                     entity: c.entity.clone(),
                     ty: None,
+                    method: c.method.clone(),
+                    args: c.args.clone(),
                 })
                 .collect(),
             body: r.impl_body.clone(),

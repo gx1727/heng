@@ -88,3 +88,38 @@ fn generated_binary_is_a_native_executable() {
         "不是 ELF 可执行文件"
     );
 }
+
+#[test]
+fn generated_project_embeds_runtime_and_runs_rule() {
+    let dir = std::env::temp_dir().join("hengc-e2e-runtime");
+    let bin = build_to(&dir, "valid_reserve_stock.heng");
+    let out = Command::new(bin).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // rule 真的被执行了
+    assert!(stdout.contains("rule ReserveStock"), "{}", stdout);
+    assert!(stdout.contains("Ok(Reserved)"), "{}", stdout);
+}
+
+#[test]
+fn generated_project_has_no_dependencies_still() {
+    let dir = std::env::temp_dir().join("hengc-e2e-deps2");
+    build_to(&dir, "valid_reserve_stock.heng");
+    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    assert!(!manifest.contains("[dependencies]"), "{}", manifest);
+}
+
+#[test]
+fn generated_rule_actually_mutates_the_store() {
+    let dir = std::env::temp_dir().join("hengc-e2e-mutate");
+    let bin = build_to(&dir, "valid_reserve_stock.heng");
+    let out = Command::new(bin).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // 种子库存 1，rule 扣减 1 → 0；version 1 → 2
+    assert!(stdout.contains("available_qty: 0"), "{}", stdout);
+    assert!(stdout.contains("version: 2"), "{}", stdout);
+}

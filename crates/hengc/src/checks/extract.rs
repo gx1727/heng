@@ -63,6 +63,7 @@ pub fn collect_transactions(body: &[Stmt]) -> Vec<TransactionBlock> {
             body,
             on_abort,
             line,
+            ..
         } = stmt
         {
             // 只看事务体；`on_abort` 处理器里的 `return` 不算事务内的 return。

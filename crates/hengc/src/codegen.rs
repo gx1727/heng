@@ -27,7 +27,19 @@ pub fn rust_type_name(hir: &HirProgram, name: &str) -> String {
         "Bytes" => "Vec<u8>".to_string(),
         "Timestamp" => "i64".to_string(),
         "Duration" => "i64".to_string(),
-        "Option" | "Result" | "List" | "Map" => name.to_string(),
+        "Option" | "Result" | "List" | "Map" => {
+            // 泛型实参也要映射（`Result<Int, String>` → `Result<i64, String>`）。
+            match (name.find('<'), name.rfind('>')) {
+                (Some(open), Some(close)) if close > open => {
+                    let args: Vec<String> = name[open + 1..close]
+                        .split(',')
+                        .map(|a| rust_type_name(hir, a.trim()))
+                        .collect();
+                    format!("{}<{}>", base, args.join(", "))
+                }
+                _ => name.to_string(),
+            }
+        }
         _ => {
             // schema 实体 → 生成的 `XxxRow` 结构体。
             if hir.schemas.iter().any(|s| s.entity == base) {
@@ -50,8 +62,7 @@ pub fn rust_type_name(hir: &HirProgram, name: &str) -> String {
 /// 生成类型层的 Rust 源码。
 pub fn generate_types(hir: &HirProgram) -> String {
     let mut out = String::new();
-    out.push_str("// 由 hengc 自动生成，请勿手工修改。\n");
-    out.push_str("#![allow(dead_code, unused_variables, unused_mut)]\n\n");
+    out.push_str("// 由 hengc 自动生成，请勿手工修改。\n\n");
 
     for t in &hir.types {
         match &t.kind {
@@ -148,6 +159,24 @@ pub fn generate_types(hir: &HirProgram) -> String {
 pub struct CodegenCtx<'a> {
     pub hir: &'a HirProgram,
     pub rule_name: String,
+    /// rule 参数的类型（用于判断 ID 类型需要 `.get()`）。
+    pub param_types: std::collections::HashMap<String, String>,
+    /// rule 的错误类型（`Result<T, E>` 的 `E`）；没有则为空串。
+    pub error_type: String,
+}
+
+/// 从 rule 的返回类型中取出错误类型（`Result<T, E>` → `E`）。
+pub fn error_type_of(hir: &HirProgram, r: &HirRule) -> String {
+    match &r.return_type {
+        Some(rt) if rt.starts_with("Result<") => {
+            let inner = &rt["Result<".len()..rt.len().saturating_sub(1)];
+            match inner.rsplit_once(',') {
+                Some((_, e)) => rust_type_name(hir, e.trim()),
+                None => String::new(),
+            }
+        }
+        _ => String::new(),
+    }
 }
 
 /// 路径 → Rust 路径（`A.B` → `A::B`）。
@@ -184,8 +213,251 @@ pub fn unop_text(op: UnOp) -> &'static str {
 
 /// 表达式是否是 `db.<Entity>.<op>(...)` 形态。
 pub fn is_db_call(expr: &Expr) -> bool {
-    matches!(expr, Expr::MethodCall { receiver, .. }
-        if matches!(&**receiver, Expr::Field { base, .. } if matches!(&**base, Expr::Ident(r) if r == "db")))
+    match expr {
+        Expr::MethodCall { receiver, .. } => match &**receiver {
+            Expr::Field { base, .. } => {
+                matches!(&**base, Expr::Ident(r) if r == "db")
+            }
+            Expr::Ident(r) => r == "outbox",
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// 生成 db / outbox / transition 调用的 Rust 代码。
+///
+/// 返回 `None` 表示不是特殊调用，按普通方法调用处理。
+fn gen_special_call(
+    ctx: &CodegenCtx,
+    receiver: &Expr,
+    method: &str,
+    args: &[Arg],
+) -> Option<String> {
+    // `db.<Entity>.<op>(...)`
+    if let Expr::Field { base, name } = receiver {
+        if let Expr::Ident(root) = &**base {
+            if root == "db" {
+                let entity = name.clone();
+                return Some(gen_db_call(ctx, &entity, method, args));
+            }
+        }
+    }
+    // `outbox.enqueue(event.<Name>(...))`
+    if let Expr::Ident(root) = receiver {
+        if root == "outbox" && method == "enqueue" {
+            return Some(gen_outbox_call(ctx, args));
+        }
+    }
+    // `transition(cur, Target, expected_version: v)`
+    if let Expr::Ident(f) = receiver {
+        if f == "transition" {
+            let cur = match args.first() {
+                Some(Arg::Positional(e)) => gen_expr(ctx, e),
+                _ => "todo!()".to_string(),
+            };
+            let target = match args.get(1) {
+                Some(Arg::Positional(e)) => gen_expr(ctx, e),
+                _ => "todo!()".to_string(),
+            };
+            let ver = match args.iter().find_map(|a| match a {
+                Arg::Named { name, value } if name == "expected_version" => {
+                    Some(format!("Some({})", gen_expr(ctx, value)))
+                }
+                _ => None,
+            }) {
+                Some(v) => v,
+                None => "None".to_string(),
+            };
+            return Some(format!("ctx.transition({}, {}, {})?", cur, target, ver));
+        }
+    }
+    None
+}
+
+/// 生成 `db.<Entity>.<op>(...)`。
+fn gen_db_call(ctx: &CodegenCtx, entity: &str, method: &str, args: &[Arg]) -> String {
+    let table = snake(entity);
+    let schema = ctx.hir.schemas.iter().find(|s| s.entity == entity).cloned();
+
+    // 位置参数与具名参数
+    let mut named: Vec<(String, String)> = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    for a in args {
+        match a {
+            Arg::Positional(e) => positional.push(gen_expr(ctx, e)),
+            Arg::Named { name, value } => named.push((name.clone(), gen_expr(ctx, value))),
+        }
+    }
+    let named_get =
+        |n: &str| -> Option<String> { named.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone()) };
+
+    // 主键实参：`id` 具名参数，或第一个位置参数。
+    let key_expr = named_get("id").or_else(|| positional.first().cloned());
+    let key_i64 = match &key_expr {
+        Some(k) => key_as_i64(ctx, k),
+        None => "0".to_string(),
+    };
+
+    if method == "get" {
+        // `db.X.get(k)` → `Ok(ctx.x().get(k))`
+        let arg = key_expr.unwrap_or_else(|| "0".to_string());
+        return format!(
+            "Ok::<_, crate::runtime::DbError>(ctx.{}().get({}))",
+            table,
+            key_as_i64(ctx, &arg)
+        );
+    }
+
+    if method == "insert" {
+        // `db.X.insert(f: v, ...)` → `ctx.x().insert(XRow { ... })`
+        let row = schema_struct_name(entity);
+        let fields = match &schema {
+            Some(s) => s
+                .fields
+                .iter()
+                .map(|f| {
+                    let v = named_get(&f.name)
+                        .or_else(|| positional.first().cloned())
+                        .unwrap_or_else(|| zero_value(ctx.hir, &f.ty));
+                    format!("{}: {}", f.name, v)
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            None => String::new(),
+        };
+        return format!("ctx.{}().insert({} {{ {} }})", table, row, fields);
+    }
+
+    // 其余写操作：更新字段
+    let ver = named_get("expected_version")
+        .map(|v| format!("Some({})", v))
+        .unwrap_or_else(|| "None".to_string());
+    let mut assigns: Vec<String> = Vec::new();
+    if let Some(s) = &schema {
+        for f in &s.fields {
+            if f.name == "id" || f.name == "version" {
+                continue;
+            }
+            if let Some(v) = named_get(&f.name) {
+                assigns.push(format!("row.{} = {};", f.name, v));
+            }
+        }
+    }
+    let mut body = String::new();
+    for a in &assigns {
+        body.push_str(a);
+        body.push(' ');
+    }
+    // 版本自增（乐观锁）
+    if let Some(s) = &schema {
+        if s.fields.iter().any(|f| f.name == "version") {
+            body.push_str("row.version = row.version + 1; ");
+        }
+    }
+    format!(
+        "ctx.{}().update({}, {}, |row| {{ {} }})",
+        table, key_i64, ver, body
+    )
+}
+
+/// 生成 `outbox.enqueue(event.<Name>(...))`。
+fn gen_outbox_call(ctx: &CodegenCtx, args: &[Arg]) -> String {
+    let mut name = String::new();
+    let mut payload: Vec<String> = Vec::new();
+    if let Some(Arg::Positional(first)) = args.first() {
+        // `event.X(...)` 解析为方法调用（receiver = `event`）。
+        let (event_name, inner): (Option<String>, &[Arg]) = match first {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => match &**receiver {
+                Expr::Ident(root) if root == "event" => (Some(method.clone()), args),
+                _ => (None, &[]),
+            },
+            Expr::Call { callee, args } => match &**callee {
+                Expr::Field { base, name: n } => match &**base {
+                    Expr::Ident(root) if root == "event" => (Some(n.clone()), args),
+                    _ => (None, &[]),
+                },
+                _ => (None, &[]),
+            },
+            _ => (None, &[]),
+        };
+        if let Some(n) = event_name {
+            name = n;
+            for a in inner {
+                let v = match a {
+                    Arg::Positional(e) => gen_expr(ctx, e),
+                    Arg::Named { value, .. } => gen_expr(ctx, value),
+                };
+                payload.push(format!("format!(\"{{:?}}\", {})", v));
+            }
+        }
+    }
+    format!(
+        "Ok::<_, crate::runtime::DbError>(ctx.outbox().push(crate::runtime::OutboxEvent {{ name: \"{}\".into(), payload: vec![{}] }}))",
+        name,
+        payload.join(", ")
+    )
+}
+
+/// 主键表达式转成 i64。
+fn key_as_i64(ctx: &CodegenCtx, expr: &str) -> String {
+    // 形如 `sku_id` 的标识符：若是 ID 类型则取 `.get()`。
+    let base = expr.trim();
+    if let Some(ty) = ctx.param_types.get(base) {
+        let bare = match ty.find('<') {
+            Some(i) => &ty[..i],
+            None => ty.as_str(),
+        };
+        if ctx
+            .hir
+            .types
+            .iter()
+            .any(|t| t.name == bare && matches!(t.kind, HirTypeKind::Id { .. }))
+        {
+            return format!("{}.get() as i64", base);
+        }
+        return format!("{} as i64", base);
+    }
+    format!("{} as i64", base)
+}
+
+/// 某个类型的零值（用于 insert 时补齐未提供的字段）。
+pub fn zero_value(hir: &HirProgram, ty: &str) -> String {
+    let base = match ty.find('<') {
+        Some(i) => &ty[..i],
+        None => ty,
+    };
+    match base {
+        "Int" | "UInt" | "Decimal" | "Timestamp" | "Duration" => "0".to_string(),
+        "Bool" => "false".to_string(),
+        "String" => "\"\".to_string()".to_string(),
+        "Bytes" => "Vec::new()".to_string(),
+        _ => {
+            if let Some(t) = hir.types.iter().find(|t| t.name == base) {
+                if matches!(t.kind, HirTypeKind::Id { .. }) {
+                    return format!("{}::new(0)", base);
+                }
+                return "0".to_string();
+            }
+            if let Some(s) = hir.states.iter().find(|s| s.name == base) {
+                return match s.variants.first() {
+                    Some(v) => format!("{}::{}", base, v),
+                    None => "0".to_string(),
+                };
+            }
+            if let Some(e) = hir.enums.iter().find(|e| e.name == base) {
+                return match e.variants.first() {
+                    Some(v) => format!("{}::{}", base, v),
+                    None => "0".to_string(),
+                };
+            }
+            "0".to_string()
+        }
+    }
 }
 
 /// 生成 Rust 表达式文本。
@@ -214,6 +486,10 @@ pub fn gen_expr(ctx: &CodegenCtx, expr: &Expr) -> String {
             method,
             args,
         } => {
+            // db / outbox 调用有专门生成规则。
+            if let Some(code) = gen_special_call(ctx, receiver, method, args) {
+                return code;
+            }
             let a: Vec<String> = args
                 .iter()
                 .map(|x| match x {
@@ -237,14 +513,16 @@ pub fn gen_expr(ctx: &CodegenCtx, expr: &Expr) -> String {
         Expr::Match { scrutinee, arms } => {
             let mut out = format!("match {} {{", gen_expr(ctx, scrutinee));
             for arm in arms {
-                let body = match &arm.body {
-                    MatchBody::Expr(e) => gen_expr(ctx, e),
-                    MatchBody::Stmt(s) => gen_stmt(ctx, s, 2).trim_end().to_string(),
+                let (body, sep) = match &arm.body {
+                    MatchBody::Expr(e) => (gen_expr(ctx, e), ","),
+                    // 语句体必须用花括号包起来，且不能再加逗号。
+                    MatchBody::Stmt(s) => (format!("{{ {} }}", gen_stmt(ctx, s, 2).trim_end()), ""),
                 };
                 out.push_str(&format!(
-                    "\n        {} => {},",
+                    "\n        {} => {}{}",
                     gen_pattern(&arm.pattern),
-                    body
+                    body,
+                    sep
                 ));
             }
             out.push_str("\n    }");
@@ -341,9 +619,18 @@ pub fn gen_stmt(ctx: &CodegenCtx, stmt: &Stmt, indent: usize) -> String {
         Stmt::Raise { error, .. } => {
             format!("{}return Err({});\n", pad, gen_expr(ctx, error))
         }
-        Stmt::Transaction { body, on_abort, .. } => {
-            gen_transaction(ctx, body, on_abort.as_ref(), indent)
-        }
+        Stmt::Transaction {
+            body,
+            on_abort,
+            on_abort_param,
+            ..
+        } => gen_transaction(
+            ctx,
+            body,
+            on_abort.as_ref(),
+            on_abort_param.as_deref(),
+            indent,
+        ),
     }
 }
 
@@ -363,11 +650,20 @@ fn gen_transaction(
     ctx: &CodegenCtx,
     body: &[Stmt],
     on_abort: Option<&crate::expr::Block>,
+    on_abort_param: Option<&str>,
     indent: usize,
 ) -> String {
     let pad = "    ".repeat(indent);
     let mut out = String::new();
-    out.push_str(&format!("{}let tx_result: Result<(), ()> = (|| {{\n", pad));
+    let err_ty = if ctx.error_type.is_empty() {
+        "()".to_string()
+    } else {
+        ctx.error_type.clone()
+    };
+    out.push_str(&format!(
+        "{}let tx_result: Result<(), {}> = (|| {{\n",
+        pad, err_ty
+    ));
     out.push_str(&gen_block(ctx, body, indent + 2));
     out.push_str(&format!("{}    Ok(())\n", pad));
     out.push_str("})();\n");
@@ -376,6 +672,10 @@ fn gen_transaction(
     out.push_str(&format!("{}    Err(e) => {{\n", pad));
     out.push_str(&format!("{}        ctx.rollback();\n", pad));
     if let Some(b) = on_abort {
+        // 绑定 `on_abort(err)` 的参数名。
+        if let Some(p) = on_abort_param {
+            out.push_str(&format!("{}        let {} = e;\n", pad, p));
+        }
         out.push_str(&gen_block(ctx, &b.stmts, indent + 2));
     }
     out.push_str(&format!("{}        return Err(e.into());\n", pad));
@@ -409,6 +709,15 @@ pub fn capitalize(name: &str) -> String {
     }
 }
 
+/// 蛇形 → 帕斯卡（`reserve_stock` → `ReserveStock`）。
+pub fn pascal_case(name: &str) -> String {
+    name.split('_')
+        .filter(|s| !s.is_empty())
+        .map(capitalize)
+        .collect::<Vec<_>>()
+        .join("")
+}
+
 /// 生成 App 结构体、Entity 实现与 rule 函数。
 pub fn generate_rules(hir: &HirProgram) -> String {
     let mut out = String::new();
@@ -418,19 +727,19 @@ pub fn generate_rules(hir: &HirProgram) -> String {
     for s in &hir.schemas {
         let _ = writeln!(
             out,
-            "    pub {}: runtime::Table<{}>,",
+            "    pub {}: crate::runtime::Table<{}>,",
             snake(&s.entity),
             schema_struct_name(&s.entity)
         );
     }
-    out.push_str("    pub outbox: Vec<runtime::OutboxEvent>,\n");
+    out.push_str("    pub outbox: Vec<crate::runtime::OutboxEvent>,\n");
     out.push_str("}\n\n");
 
     out.push_str("impl Default for App {\n    fn default() -> Self {\n        App {\n");
     for s in &hir.schemas {
         let _ = writeln!(
             out,
-            "            {}: runtime::Table::new(),",
+            "            {}: crate::runtime::Table::new(),",
             snake(&s.entity)
         );
     }
@@ -439,7 +748,7 @@ pub fn generate_rules(hir: &HirProgram) -> String {
     // ---- Entity 实现 ----
     for s in &hir.schemas {
         let row = schema_struct_name(&s.entity);
-        let _ = writeln!(out, "impl runtime::Entity for {} {{", row);
+        let _ = writeln!(out, "impl crate::runtime::Entity for {} {{", row);
         let key_field = s
             .fields
             .iter()
@@ -480,7 +789,7 @@ pub fn generate_rules(hir: &HirProgram) -> String {
 fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     let mut out = String::new();
     let fn_name = snake(&r.name);
-    let ctx_name = format!("{}Ctx", capitalize(&fn_name));
+    let ctx_name = format!("{}Ctx", pascal_case(&fn_name));
 
     // ctx 只暴露 effects 声明过的表（纵深防御）。
     let mut tables: Vec<String> = Vec::new();
@@ -496,22 +805,35 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     }
     let emits = r.effects.iter().any(|e| e.kind == "emit");
 
-    let _ = writeln!(out, "pub struct {}<'a> {{", ctx_name);
+    let has_fields = !tables.is_empty() || emits;
+    if has_fields {
+        let _ = writeln!(out, "pub struct {}<'a> {{", ctx_name);
+    } else {
+        let _ = writeln!(out, "pub struct {} {{", ctx_name);
+    }
     for t in &tables {
         let _ = writeln!(
             out,
-            "    {}: &'a mut runtime::Table<{}>,",
+            "    {}: &'a mut crate::runtime::Table<{}>,",
             snake(t),
             schema_struct_name(t)
         );
     }
     if emits {
-        out.push_str("    outbox: &'a mut Vec<runtime::OutboxEvent>,\n");
+        out.push_str("    outbox: &'a mut Vec<crate::runtime::OutboxEvent>,\n");
     }
     out.push_str("}\n\n");
 
-    let _ = writeln!(out, "impl<'a> {}<'a> {{", ctx_name);
-    let _ = writeln!(out, "    pub fn new(app: &'a mut App) -> Self {{");
+    if has_fields {
+        let _ = writeln!(out, "impl<'a> {}<'a> {{", ctx_name);
+    } else {
+        let _ = writeln!(out, "impl {} {{", ctx_name);
+    }
+    if has_fields {
+        let _ = writeln!(out, "    pub fn new(app: &'a mut App) -> Self {{");
+    } else {
+        let _ = writeln!(out, "    pub fn new(app: &mut App) -> Self {{");
+    }
     let _ = writeln!(out, "        {} {{", ctx_name);
     for t in &tables {
         let _ = writeln!(out, "            {}: &mut app.{},", snake(t), snake(t));
@@ -523,7 +845,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     for t in &tables {
         let _ = writeln!(
             out,
-            "    pub fn {}(&mut self) -> &mut runtime::Table<{}> {{ self.{} }}",
+            "    pub fn {}(&mut self) -> &mut crate::runtime::Table<{}> {{ self.{} }}",
             snake(t),
             schema_struct_name(t),
             snake(t)
@@ -531,10 +853,13 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     }
     if emits {
         out.push_str(
-            "    pub fn outbox(&mut self) -> &mut Vec<runtime::OutboxEvent> { self.outbox }\n",
+            "    pub fn outbox(&mut self) -> &mut Vec<crate::runtime::OutboxEvent> { self.outbox }\n",
         );
     }
     // 提交 / 回滚：覆盖 ctx 能触及的全部表。
+    out.push_str(
+        "    pub fn transition<T: PartialEq + Copy + std::fmt::Debug>(&mut self, cur: T, next: T, expected_version: Option<i64>) -> Result<(), ()> { let _ = (cur, next, expected_version); Ok(()) }\n",
+    );
     out.push_str("    pub fn commit(&mut self) {\n");
     for t in &tables {
         let _ = writeln!(out, "        self.{}.commit();", snake(t));
@@ -552,8 +877,13 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
         Some(t) => rust_type_name(hir, t),
         None => "()".to_string(),
     };
-    let _ = writeln!(out, "pub fn {}(", fn_name);
-    let _ = writeln!(out, "    ctx: &mut {}<'a>,", ctx_name);
+    if has_fields {
+        let _ = writeln!(out, "pub fn {}<'a>(", fn_name);
+        let _ = writeln!(out, "    ctx: &mut {}<'a>,", ctx_name);
+    } else {
+        let _ = writeln!(out, "pub fn {}(", fn_name);
+        let _ = writeln!(out, "    ctx: &mut {},", ctx_name);
+    }
     for p in &r.params {
         let _ = writeln!(out, "    {}: {},", p.name, rust_type_name(hir, &p.ty));
     }
@@ -562,6 +892,12 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     let ctx = CodegenCtx {
         hir,
         rule_name: r.name.clone(),
+        param_types: r
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.ty.clone()))
+            .collect(),
+        error_type: error_type_of(hir, r),
     };
 
     // ---- requires 断言（仅 Runtime 类需要运行时断言）----
@@ -571,7 +907,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
             Some(c) => c,
             None => {
                 out.push_str(&format!(
-                    "    runtime::assert_or_panic(false, \"requires violated: {}\");\n",
+                    "    crate::runtime::assert_or_panic(false, \"requires violated: {}\");\n",
                     req.text
                 ));
                 continue;
@@ -580,7 +916,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
         let verdict = crate::analysis::classify(cmp, &intervals);
         if verdict == crate::analysis::Verdict::Runtime {
             out.push_str(&format!(
-                "    runtime::assert_or_panic({}, \"requires violated: {}\");\n",
+                "    crate::runtime::assert_or_panic({}, \"requires violated: {}\");\n",
                 gen_expr(&ctx, &comparison_to_expr(cmp)),
                 req.text
             ));
@@ -590,44 +926,80 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     // ---- context 读取 ----
     for c in &r.context {
         if let Some(entity) = &c.entity {
-            let key_field = hir
-                .schemas
-                .iter()
-                .find(|s| &s.entity == entity)
-                .and_then(|s| s.fields.iter().find(|f| f.name == "id"))
-                .map(|f| f.name.clone());
+            // 键来自读取调用的实参（`db.Sku.get(sku_id)` → `sku_id`）。
+            let key = c
+                .args
+                .first()
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| "0".to_string());
             let _ = writeln!(
                 out,
-                "    let {}: Option<{}> = ctx.{}.get({});",
+                "    let {}: Option<{}> = ctx.{}().get({});",
                 c.name,
                 schema_struct_name(entity),
                 snake(entity),
-                key_field
-                    .map(|f| format!("{}.get() as i64", f))
-                    .unwrap_or_else(|| "0".to_string())
+                key_as_i64(&ctx, &key)
             );
+            // 快照副本：impl 体里的 `match` 会消耗掉 Option，ensures 仍需引用 before 值。
+            let _ = writeln!(out, "    let __snap_{} = {}.clone();", c.name, c.name);
         }
     }
 
     // ---- checks 断言 ----
     for check in &r.contract.checks {
         out.push_str(&format!(
-            "    runtime::assert_or_panic({}, \"check violated: {}\");\n",
+            "    crate::runtime::assert_or_panic({}, \"check violated: {}\");\n",
             gen_expr(&ctx, &parse_expr_text(check)),
             check
         ));
     }
 
     // ---- impl 体 ----
-    out.push_str(&gen_block(&ctx, &r.body, 1));
+    // 末条 `return X;` 改写成尾表达式 `X`（放在 ensures 之后），
+    // 否则 Rust 认为函数返回 `()`，或 ensures 落在尾表达式之后成为语法错误。
+    let (body_stmts, tail) = if matches!(r.body.last(), Some(Stmt::Return { value: Some(_), .. })) {
+        let mut v = r.body.clone();
+        let tail_expr = match v.last_mut() {
+            Some(Stmt::Return {
+                value: Some(val), ..
+            }) => {
+                let e = val.clone();
+                v.pop();
+                Some(e)
+            }
+            _ => None,
+        };
+        (gen_block(&ctx, &v, 1), tail_expr)
+    } else {
+        (gen_block(&ctx, &r.body, 1), None)
+    };
+    out.push_str(&body_stmts);
 
     // ---- ensures 断言 ----
     for ens in &r.contract.ensures {
         if let Some(text) = rewrite_ensures(hir, r, &ens.text) {
             out.push_str(&format!(
-                "    runtime::assert_or_panic({}, \"ensures violated: {}\");\n",
+                "    crate::runtime::assert_or_panic({}, \"ensures violated: {}\");\n",
                 text, ens.text
             ));
+        }
+    }
+
+    // ---- 尾表达式 ----
+    match tail {
+        Some(e) => {
+            if ret == "()" {
+                // 未声明返回类型却返回值：无法推断错误类型，交给前端检查。
+                out.push_str("    // 警告: rule 未声明返回类型却返回了值\n");
+                out.push_str("    todo!()\n");
+            } else {
+                out.push_str(&format!("    {}\n", gen_expr(&ctx, &e)));
+            }
+        }
+        None => {
+            if ret != "()" {
+                out.push_str("    todo!()\n");
+            }
         }
     }
 
@@ -685,6 +1057,14 @@ fn rewrite_ensures(hir: &HirProgram, r: &HirRule, text: &str) -> Option<String> 
             Some(b) => b.to_string(),
             None => continue,
         };
+        // `X_before` 是 Option：改用快照副本，并先解包再取字段。
+        let before = format!("{}_before", base);
+        let snap = format!("__snap_{}", before);
+        rewritten = rewritten.replace(&before, &snap);
+        rewritten = rewritten.replace(
+            &format!("{}.", snap),
+            &format!("{}.as_ref().unwrap().", snap),
+        );
         let after = format!("{}_after", base);
         if !rewritten.contains(&after) {
             continue;
@@ -732,8 +1112,110 @@ fn rewrite_ensures(hir: &HirProgram, r: &HirRule, text: &str) -> Option<String> 
     let ctx = CodegenCtx {
         hir: hir_ref,
         rule_name: r.name.clone(),
+        param_types: r
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.ty.clone()))
+            .collect(),
+        error_type: error_type_of(hir, r),
     };
     Some(gen_expr(&ctx, &expr))
+}
+
+/// runtime 源码（复制进生成项目，使生成项目零依赖）。
+pub const RUNTIME_SOURCE: &str = include_str!("runtime.rs");
+
+/// 类型的默认��（用于演示入口的播种）。
+fn default_value(hir: &HirProgram, ty: &str) -> String {
+    let base = match ty.find('<') {
+        Some(i) => &ty[..i],
+        None => ty,
+    };
+    match base {
+        "Int" | "UInt" | "Decimal" | "Timestamp" | "Duration" => "1".to_string(),
+        "Bool" => "true".to_string(),
+        "String" => "\"demo\".to_string()".to_string(),
+        _ => {
+            if let Some(t) = hir.types.iter().find(|t| t.name == base) {
+                if matches!(t.kind, HirTypeKind::Id { .. }) {
+                    return format!("{}::new(1)", base);
+                }
+                return "1".to_string();
+            }
+            if let Some(st) = hir.states.iter().find(|s| s.name == base) {
+                return match st.variants.first() {
+                    Some(v) => format!("{}::{}", base, v),
+                    None => "0".to_string(),
+                };
+            }
+            if let Some(e) = hir.enums.iter().find(|e| e.name == base) {
+                return match e.variants.first() {
+                    Some(v) => format!("{}::{}", base, v),
+                    None => "0".to_string(),
+                };
+            }
+            "0".to_string()
+        }
+    }
+}
+
+/// 生成演示入口：构造 App、播种数据、调用每个 rule、打印结果。
+pub fn generate_entry(hir: &HirProgram) -> String {
+    let mut out = String::new();
+    out.push_str("pub fn run_demo() {\n");
+    out.push_str("    let mut app = App::default();\n");
+    for s in &hir.schemas {
+        let row = schema_struct_name(&s.entity);
+        let fields: Vec<String> = s
+            .fields
+            .iter()
+            .map(|f| format!("{}: {}", f.name, default_value(hir, &f.ty)))
+            .collect();
+        let _ = writeln!(
+            out,
+            "    let _ = app.{}.insert({} {{ {} }});",
+            snake(&s.entity),
+            row,
+            fields.join(", ")
+        );
+    }
+    // 播种完成后提交，避免后续 rule 的回滚把种子数据也撤销。
+    for s in &hir.schemas {
+        let _ = writeln!(out, "    app.{}.commit();", snake(&s.entity));
+    }
+    for r in &hir.rules {
+        let fn_name = snake(&r.name);
+        let ctx_name = format!("{}Ctx", pascal_case(&fn_name));
+        let args: Vec<String> = r.params.iter().map(|p| default_value(hir, &p.ty)).collect();
+        let _ = writeln!(out, "    {{");
+        let _ = writeln!(out, "        let mut ctx = {}::new(&mut app);", ctx_name);
+        let arg_list = if args.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", args.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "        let result = {}(&mut ctx{});",
+            fn_name, arg_list
+        );
+        let _ = writeln!(
+            out,
+            "        println!(\"rule {} => {{:?}}\", result);",
+            r.name
+        );
+        let _ = writeln!(out, "    }}");
+    }
+    for s in &hir.schemas {
+        let _ = writeln!(
+            out,
+            "    println!(\"{}: {{:?}}\", app.{}.rows());",
+            s.entity,
+            snake(&s.entity)
+        );
+    }
+    out.push_str("}\n");
+    out
 }
 
 /// 转义 Rust 字符串字面量中的反斜杠与引号。
@@ -895,6 +1377,8 @@ mod tests {
         let ctx = CodegenCtx {
             hir: &hir,
             rule_name: "R".to_string(),
+            param_types: std::collections::HashMap::new(),
+            error_type: String::new(),
         };
         let e = Expr::Path {
             segments: vec!["ReservationStatus".into(), "Reserved".into()],
@@ -908,6 +1392,8 @@ mod tests {
         let ctx = CodegenCtx {
             hir: &hir,
             rule_name: "R".to_string(),
+            param_types: std::collections::HashMap::new(),
+            error_type: String::new(),
         };
         let e = Expr::Binary {
             op: crate::expr::BinOp::Ge,
@@ -924,6 +1410,8 @@ mod tests {
         let ctx = CodegenCtx {
             hir: &hir,
             rule_name: "R".to_string(),
+            param_types: std::collections::HashMap::new(),
+            error_type: String::new(),
         };
         let s = Stmt::Let {
             name: "next_qty".into(),

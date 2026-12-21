@@ -9,7 +9,7 @@ use std::fmt;
 use std::rc::Rc;
 
 /// 实体：表的行类型必须能给出自己的键与版本。
-pub trait Entity: Clone + Default {
+pub trait Entity: Clone {
     /// 主键（i64）。
     fn key(&self) -> i64;
     /// 行版本（乐观锁）；默认 0。

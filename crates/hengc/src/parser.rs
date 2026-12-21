@@ -1008,6 +1008,7 @@ impl Parser {
                         let body_tokens = self.collect_brace_block()?;
                         let body = self.parse_stmt_list(body_tokens);
                         let mut on_abort = None;
+                        let mut on_abort_param = None;
                         if self.at_ident("on_abort") {
                             self.bump();
                             // `on_abort(err)` 的参数
@@ -1025,9 +1026,12 @@ impl Parser {
                                             self.bump();
                                         }
                                         TokenKind::Eof => break,
-                                        _ => {
-                                            self.bump();
-                                        }
+                                        _ => match self.expect_ident() {
+                                            Some((n, _)) => on_abort_param = Some(n),
+                                            None => {
+                                                self.bump();
+                                            }
+                                        },
                                     }
                                 }
                             }
@@ -1038,6 +1042,7 @@ impl Parser {
                         Some(Stmt::Transaction {
                             body,
                             on_abort,
+                            on_abort_param,
                             line,
                         })
                     }
@@ -1243,15 +1248,42 @@ fn parse_context_bindings(tokens: &[Token]) -> Vec<ContextBinding> {
             sub.bump();
         }
         let (entity, method) = extract_db_call(&expr_text);
+        let args = extract_call_args(&expr_text);
         out.push(ContextBinding {
             name,
             expr_text,
             entity,
             method,
+            args,
             line,
         });
     }
     out
+}
+
+/// 从表达式文本中提取调用实参（`db.X.get(a, b)` → `[("a", ""), ("b", "")]`）。
+///
+/// v0.1 只取位置参数的名字（值在 codegen 里从 AST 重新生成）。
+fn extract_call_args(expr: &str) -> Vec<(String, String)> {
+    let open = match expr.find('(') {
+        Some(i) => i,
+        None => return Vec::new(),
+    };
+    let close = match expr.rfind(')') {
+        Some(i) if i > open => i,
+        _ => return Vec::new(),
+    };
+    let inner = &expr[open + 1..close];
+    inner
+        .split(',')
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .map(|a| match a.split_once(':') {
+            Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
+            // 位置参数：名字本身就是表达式。
+            None => (a.clone(), a.clone()),
+        })
+        .collect()
 }
 
 /// 从表达式文本中提取 `db.<Entity>.<method>` 形式的调用。

@@ -3,6 +3,13 @@ type OrderId = Id<Order>;
 type Quantity = Int(min: 0);
 type StockQty = Int(min: 0);
 
+enum ReserveError {
+  SkuNotFound;
+  InsufficientStock;
+  Conflict;
+  OutboxFailed;
+}
+
 schema {
   Sku {
     id: SkuId;

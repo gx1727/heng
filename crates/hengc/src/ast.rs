@@ -110,6 +110,8 @@ pub struct ContextBinding {
     pub expr_text: String,
     pub entity: Option<String>,
     pub method: Option<String>,
+    /// 调用实参（名 → 表达式文本）。
+    pub args: Vec<(String, String)>,
     pub line: usize,
 }
 
