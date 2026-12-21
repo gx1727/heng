@@ -33,13 +33,21 @@ impl SqliteBackend {
     fn create_tables(&self) -> Result<(), DbError> {
         let conn = self.conn.borrow();
         for t in &self.schema.tables {
+            // 第一列是主键（唯一约束），保证重复插入被拒绝。
             let cols: Vec<String> = t
                 .columns
                 .iter()
-                .map(|c| format!("{} INTEGER NOT NULL DEFAULT 0", c))
+                .enumerate()
+                .map(|(i, c)| {
+                    if i == 0 {
+                        format!("\"{}\" INTEGER NOT NULL PRIMARY KEY", c)
+                    } else {
+                        format!("\"{}\" INTEGER NOT NULL DEFAULT 0", c)
+                    }
+                })
                 .collect();
             let sql = format!(
-                "CREATE TABLE IF NOT EXISTS {} ({})",
+                "CREATE TABLE IF NOT EXISTS \"{}\" ({})",
                 t.name,
                 cols.join(", ")
             );
@@ -78,12 +86,21 @@ impl SqliteBackend {
         let mut out = Vec::new();
         for i in 0..ts.columns.len() {
             let v = row
-                .get(i)
+                .get_ref(i)
                 .map_err(|e| DbError::Backend(e.to_string()))?;
             out.push(Self::from_sql(v));
         }
         Ok(out)
     }
+}
+
+/// 列名加引号（部分名字是 SQL 保留字）。
+fn quoted_columns(ts: &TableSchema) -> String {
+    ts.columns
+        .iter()
+        .map(|c| format!("\"{}\"", c))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl Backend for SqliteBackend {
@@ -93,8 +110,8 @@ impl Backend for SqliteBackend {
             .ok_or_else(|| DbError::Backend(format!("未知表 {}", table)))?;
         let conn = self.conn.borrow();
         let sql = format!(
-            "SELECT {} FROM {} WHERE {} = ?1",
-            ts.columns.join(", "),
+            "SELECT {} FROM \"{}\" WHERE \"{}\" = ?1",
+            quoted_columns(ts),
             table,
             ts.columns[0]
         );
@@ -117,15 +134,15 @@ impl Backend for SqliteBackend {
         let conn = self.conn.borrow();
         let placeholders: Vec<String> = (1..=values.len()).map(|i| format!("?{}", i)).collect();
         let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({})",
+            "INSERT INTO \"{}\" ({}) VALUES ({})",
             table,
-            ts.columns.join(", "),
+            quoted_columns(ts),
             placeholders.join(", ")
         );
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| DbError::Backend(e.to_string()))?;
-        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(Self::to_sql).collect();
+        let refs: Vec<rusqlite::types::Value> = values.iter().map(Self::to_sql).collect();
         stmt.execute(rusqlite::params_from_iter(refs))
             .map_err(|e| {
                 if e.to_string().contains("UNIQUE") {
@@ -149,15 +166,23 @@ impl Backend for SqliteBackend {
             .ok_or_else(|| DbError::Backend(format!("未知表 {}", table)))?;
         let conn = self.conn.borrow();
         let sets: Vec<String> = (0..values.len())
-            .map(|i| format!("{} = ?{}", ts.columns[i], i + 1))
+            .map(|i| format!("\"{}\" = ?{}", ts.columns[i], i + 1))
             .collect();
         let mut sql = format!("UPDATE {} SET {}", table, sets.join(", "));
         let mut args: Vec<Box<dyn rusqlite::ToSql>> =
             values.iter().map(|v| Box::new(Self::to_sql(v)) as Box<dyn rusqlite::ToSql>).collect();
-        sql.push_str(&format!(" WHERE {} = ?{}", ts.columns[0], values.len() + 1));
+        sql.push_str(&format!(
+            " WHERE \"{}\" = ?{}",
+            ts.columns[0],
+            values.len() + 1
+        ));
         args.push(Box::new(key));
         if let (Some(vc), Some(ev)) = (ts.version_col, expected_version) {
-            sql.push_str(&format!(" AND {} = ?{}", ts.columns[vc], values.len() + 2));
+            sql.push_str(&format!(
+                " AND \"{}\" = ?{}",
+                ts.columns[vc],
+                values.len() + 2
+            ));
             args.push(Box::new(ev));
         }
         let n = conn
@@ -174,7 +199,7 @@ impl Backend for SqliteBackend {
             .table_of(table)
             .ok_or_else(|| DbError::Backend(format!("未知表 {}", table)))?;
         let conn = self.conn.borrow();
-        let sql = format!("SELECT {} FROM {}", ts.columns.join(", "), table);
+        let sql = format!("SELECT {} FROM \"{}\"", quoted_columns(ts), table);
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| DbError::Backend(e.to_string()))?;

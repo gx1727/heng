@@ -296,6 +296,13 @@ fn run_build(paths: &[String], out_dir: &Path, db_mode: &str) -> Result<ExitCode
         hengc::codegen::RUNTIME_SOURCE,
     )
     .map_err(|e| e.to_string())?;
+    if db_mode == "sqlite" {
+        std::fs::write(
+            out_dir.join("src/runtime_sqlite.rs"),
+            hengc::codegen::RUNTIME_SQLITE_SOURCE,
+        )
+        .map_err(|e| e.to_string())?;
+    }
     std::fs::write(
         out_dir.join("src/app.rs"),
         format!(
