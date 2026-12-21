@@ -434,6 +434,7 @@ impl Parser {
         let mut rule = RuleDecl {
             name,
             line,
+            impl_body: Vec::new(),
             params,
             return_type,
             intent: None,

@@ -68,6 +68,8 @@ pub struct TransitionEdge {
 pub struct RuleDecl {
     pub name: String,
     pub line: usize,
+    /// `impl` 体解析出的语句序列（M2-1 起）。
+    pub impl_body: Vec<crate::expr::Stmt>,
     pub params: Vec<Param>,
     pub return_type: Option<String>,
     pub intent: Option<String>,
