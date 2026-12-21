@@ -482,14 +482,18 @@ fn snapshot_names(r: &HirRule) -> Vec<String> {
 }
 
 /// 断言失败时的上下文串：规则名 + 阶段 + 快照。
-fn ctx_context(_ctx: &CodegenCtx, r: &HirRule, phase: &str, snapshots: &[String]) -> String {
-    let mut parts = vec![format!("rule={}", r.name), format!("phase={}", phase)];
-    if !snapshots.is_empty() {
-        let items: Vec<String> = snapshots.iter().map(|s| format!("{}={:?}", s, s)).collect();
-        parts.push(format!("before={{{}}}", items.join(", ")));
+fn ctx_context(r: &HirRule, phase: &str, snapshots: &[String]) -> String {
+    let head = format!("rule={} phase={}", r.name, phase).replace('"', "'");
+    if snapshots.is_empty() {
+        return format!("format!(\"{}\")", head);
     }
-    // 上下文串里不能出现未转义的引号（会被写进 Rust 字符串字面量）。
-    parts.join(" ").replace('\\', "\\\\").replace('"', "'")
+    // 用引用，避免 Debug 格式化把快照 move 掉。
+    let items: Vec<String> = snapshots.iter().map(|s| format!("&__snap_{}", s)).collect();
+    format!(
+        "format!(\"{} before={{:?}}\", ({}))",
+        head,
+        items.join(", ")
+    )
 }
 
 /// 收集 rule 涉及的状态机合法跃迁（状态名 → 跃迁列表）。
@@ -1185,9 +1189,9 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
             Some(c) => c,
             None => {
                 out.push_str(&format!(
-                    "    crate::runtime::assert_or_panic(false, \"requires violated: {}\", \"{}\");\n",
+                    "    crate::runtime::assert_or_panic(false, \"requires violated: {}\", &{});\n",
                     req.text,
-                    ctx_context(&ctx, r, "requires", &[])
+                    ctx_context(r, "requires", &[])
                 ));
                 continue;
             }
@@ -1195,10 +1199,10 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
         let verdict = crate::analysis::classify(cmp, &intervals);
         if verdict == crate::analysis::Verdict::Runtime {
             out.push_str(&format!(
-                "    crate::runtime::assert_or_panic({}, \"requires violated: {}\", \"{}\");\n",
+                "    crate::runtime::assert_or_panic({}, \"requires violated: {}\", &{});\n",
                 gen_expr(&ctx, &comparison_to_expr(cmp)),
                 req.text,
-                ctx_context(&ctx, r, "requires", &[])
+                ctx_context(r, "requires", &[])
             ));
         }
     }
@@ -1228,10 +1232,10 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     // ---- checks 断言 ----
     for check in &r.contract.checks {
         out.push_str(&format!(
-            "    crate::runtime::assert_or_panic({}, \"check violated: {}\", \"{}\");\n",
+            "    crate::runtime::assert_or_panic({}, \"check violated: {}\", &{});\n",
             gen_expr(&ctx, &parse_expr_text(check)),
             check,
-            ctx_context(&ctx, r, "checks", &snapshot_names(r))
+            ctx_context(r, "checks", &snapshot_names(r))
         ));
     }
 
@@ -1260,10 +1264,10 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     for ens in &r.contract.ensures {
         if let Some(text) = rewrite_ensures(hir, r, &ens.text) {
             out.push_str(&format!(
-                "    crate::runtime::assert_or_panic({}, \"ensures violated: {}\", \"{}\");\n",
+                "    crate::runtime::assert_or_panic({}, \"ensures violated: {}\", &{});\n",
                 text,
                 ens.text,
-                ctx_context(&ctx, r, "ensures", &snapshot_names(r))
+                ctx_context(r, "ensures", &snapshot_names(r))
             ));
         }
     }
