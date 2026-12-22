@@ -1447,6 +1447,9 @@ pub const RUNTIME_SOURCE: &str = include_str!("runtime.rs");
 /// SQLite 后端源码（仅 `--db sqlite` 模式复制进生成项目）。
 pub const RUNTIME_SQLITE_SOURCE: &str = include_str!("runtime_sqlite.rs");
 
+/// PostgreSQL 后端源码（仅 `--db postgres` 模式复制进生成项目）。
+pub const RUNTIME_PG_SOURCE: &str = include_str!("runtime_pg.rs");
+
 /// 类型的默认��（用于演示入口的播种）。
 fn default_value(hir: &HirProgram, ty: &str) -> String {
     let base = match ty.find('<') {
@@ -1487,6 +1490,8 @@ pub fn generate_entry(hir: &HirProgram, db_mode: &str) -> String {
     out.push_str("pub fn run_demo() {\n");
     let backend_expr = if db_mode == "sqlite" {
         "std::rc::Rc::new(std::cell::RefCell::new(crate::runtime_sqlite::SqliteBackend::new(&std::env::var(\"HENG_DB_PATH\").unwrap_or_else(|_| \"heng.db\".to_string()), schema()).unwrap())) as std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>"
+    } else if db_mode == "postgres" {
+        "std::rc::Rc::new(std::cell::RefCell::new(crate::runtime_pg::PgBackend::new(&std::env::var(\"HENG_PG_URL\").unwrap_or_else(|_| \"host=localhost port=55432 user=postgres password=heng dbname=heng\".to_string()), schema()).unwrap())) as std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>"
     } else {
         "std::rc::Rc::new(std::cell::RefCell::new(crate::runtime::MemoryBackend::new(schema()))) as std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>"
     };

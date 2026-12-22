@@ -328,8 +328,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "build" => {
             let dir = out_dir.unwrap_or_else(|| DEFAULT_OUT_DIR.to_string());
             let mode = db_mode.unwrap_or_else(|| "memory".to_string());
-            if mode != "memory" && mode != "sqlite" {
-                return Err(format!("未知存储后端 '{}'（支持 memory / sqlite）", mode));
+            if mode != "memory" && mode != "sqlite" && mode != "postgres" {
+                return Err(format!(
+                    "未知存储后端 '{}'（支持 memory / sqlite / postgres）",
+                    mode
+                ));
             }
             run_build(&paths, Path::new(&dir), &mode)
         }
@@ -536,6 +539,15 @@ version = "0.1.0"
 edition = "2021"
 "#;
 
+const PROJECT_CARGO_TOML_PG: &str = r#"[package]
+name = "heng_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+postgres = "0.19"
+"#;
+
 const PROJECT_CARGO_TOML_SQLITE: &str = r#"[package]
 name = "heng_app"
 version = "0.1.0"
@@ -552,6 +564,9 @@ fn project_lib_rs(db_mode: &str) -> String {
     );
     if db_mode == "sqlite" {
         out.push_str("pub mod runtime_sqlite;\n");
+    }
+    if db_mode == "postgres" {
+        out.push_str("pub mod runtime_pg;\n");
     }
     out
 }
@@ -585,10 +600,10 @@ fn run_build(paths: &[String], out_dir: &Path, db_mode: &str) -> Result<ExitCode
 
     // 写出 cargo 项目（零外部依赖，因此 cargo build 完全离线可用）。
     std::fs::create_dir_all(out_dir.join("src")).map_err(|e| e.to_string())?;
-    let cargo_toml = if db_mode == "sqlite" {
-        PROJECT_CARGO_TOML_SQLITE
-    } else {
-        PROJECT_CARGO_TOML
+    let cargo_toml = match db_mode {
+        "sqlite" => PROJECT_CARGO_TOML_SQLITE,
+        "postgres" => PROJECT_CARGO_TOML_PG,
+        _ => PROJECT_CARGO_TOML,
     };
     std::fs::write(out_dir.join("Cargo.toml"), cargo_toml).map_err(|e| e.to_string())?;
     std::fs::write(
@@ -600,6 +615,13 @@ fn run_build(paths: &[String], out_dir: &Path, db_mode: &str) -> Result<ExitCode
         std::fs::write(
             out_dir.join("src/runtime_sqlite.rs"),
             hengc::codegen::RUNTIME_SQLITE_SOURCE,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if db_mode == "postgres" {
+        std::fs::write(
+            out_dir.join("src/runtime_pg.rs"),
+            hengc::codegen::RUNTIME_PG_SOURCE,
         )
         .map_err(|e| e.to_string())?;
     }
