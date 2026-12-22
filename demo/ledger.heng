@@ -1,0 +1,168 @@
+// ──────────────────────────────────────────────────────────────
+//  Heng demo：库存预占 + 账户扣款（账务/库存业务）
+//  人和 AI 一起写：intent / contract / effects 由人定规，
+//  impl @ai 里的实现由 AI 填、编译器当裁判。
+// ──────────────────────────────────────────────────────────────
+
+type AccountId = Id<Account>;
+type SkuId     = Id<Sku>;
+type OrderId   = Id<Order>;
+
+type Money = Decimal(cur: CNY, scale: 2, min: 0);
+type Qty   = Int(min: 0);
+type Ver   = Int;
+
+enum LedgerError {
+  InsufficientBalance;
+  InsufficientStock;
+  Conflict;
+}
+
+schema {
+  Account {
+    id: AccountId;
+    balance: Money;
+    version: Ver;
+  }
+  Sku {
+    id: SkuId;
+    available_qty: Int;
+    version: Ver;
+  }
+  Reservation {
+    order_id: OrderId;
+    sku_id: SkuId;
+    status: ReservationStatus;
+    version: Ver;
+  }
+  Order {
+    id: OrderId;
+    version: Ver;
+  }
+}
+
+state ReservationStatus {
+  Pending;
+  Reserved;
+  Released;
+
+  transitions {
+    Pending  -> Reserved;
+    Pending  -> Released;
+    Reserved -> Released;
+  }
+}
+
+// ── 规则 1：按订单与商品幂等锁定库存 ─────────────────────────
+rule ReserveStock(
+  sku_id: SkuId,
+  order_id: OrderId,
+  qty: Qty
+): Result<ReservationStatus, LedgerError> {
+  intent {
+    "按订单与商品幂等锁定库存；事务内完成扣库、预占状态跃迁与 outbox 入队。"
+  }
+
+  idempotency {
+    key: (order_id, sku_id);
+    replay: return_previous_result;
+  }
+
+  context {
+    sku_before = db.Sku.get(sku_id);
+    res_before = db.Reservation.get(order_id);
+  }
+
+  contract {
+    requires(qty >= 1);
+    checks {
+      sku_before.is_some();
+    }
+    ensures(result.is_ok() implies
+      sku_after.available_qty == sku_before.available_qty - qty);
+    ensures(result.is_err() implies
+      sku_before.available_qty == sku_before.available_qty);
+  }
+
+  effects {
+    read(db.Sku, by: sku_id);
+    read(db.Reservation, by: order_id);
+    write(db.Sku, by: sku_id, max_rows: 1, versioned);
+    emit(event.StockReserved(order_id, sku_id, qty), delivery: outbox);
+  }
+
+  impl @ai {
+    let sku = match (sku_before) {
+      Some(s) => s,
+      None    => return Err(LedgerError.InsufficientStock),
+    };
+
+    transaction {
+      db.Sku.set_available_qty(
+        id: sku_id,
+        available_qty: sku.available_qty - qty
+      ) or raise LedgerError.Conflict;
+      outbox.enqueue(event.StockReserved(order_id, sku_id, qty))
+        or raise LedgerError.Conflict;
+      transition(ReservationStatus.Pending, ReservationStatus.Reserved, expected_version: sku.version);
+    } on_abort(err) {
+      return Err(err);
+    }
+
+    return Ok(ReservationStatus.Reserved);
+  }
+}
+
+// ── 规则 2：从账户扣款（余额绝不能为负）───────────────────────
+rule PayOrder(
+  account_id: AccountId,
+  amount: Money
+): Result<Money, LedgerError> {
+  intent {
+    "校验余额后扣款；任一失败路径必须保持余额不变（回滚）。"
+  }
+
+  idempotency {
+    key: (account_id);
+    replay: return_previous_result;
+  }
+
+  context {
+    acct_before = db.Account.get(account_id);
+  }
+
+  contract {
+    requires(amount >= 1);
+    checks {
+      acct_before.is_some();
+      acct_before.balance >= amount;
+    }
+    ensures(result.is_ok() implies
+      acct_after.balance == acct_before.balance - amount);
+    ensures(result.is_err() implies
+      acct_before.balance == acct_before.balance);
+  }
+
+  effects {
+    read(db.Account, by: account_id);
+    write(db.Account, by: account_id, max_rows: 1, versioned);
+  }
+
+  impl @ai {
+    let acct = match (acct_before) {
+      Some(a) => a,
+      None    => return Err(LedgerError.InsufficientBalance),
+    };
+
+    transaction {
+      db.Account.set_balance(
+        id: account_id,
+        balance: acct.balance - amount
+      ) or raise LedgerError.InsufficientBalance;
+    } on_abort(err) {
+      return Err(err);
+    }
+
+    return Ok(amount);
+  }
+}

@@ -34,6 +34,14 @@ Capabilities not yet implemented are listed in [Status and roadmap](#status-and-
 
 ## Quick start
 
+Want to see it end to end first? One command runs the whole toolchain (check → contract → views → build → run → SQLite persistence → contract tests → coverage):
+
+```bash
+bash demo/run.sh
+```
+
+Demo sources live in [`demo/ledger.heng`](demo/ledger.heng) (stock reservation + account payment) and [`demo/counter.heng`](demo/counter.heng) (persistence demo).
+
 Requires Rust 1.98 or newer.
 
 ```bash

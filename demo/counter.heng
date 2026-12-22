@@ -1,0 +1,49 @@
+// 极简演示：每跑一次，计数 +1（用来展示 SQLite / PostgreSQL 的跨进程持久化）
+
+type CounterId = Id<Counter>;
+type N = Int;
+type Ver = Int;
+
+schema {
+  Counter {
+    id: CounterId;
+    n: N;
+    version: Ver;
+  }
+}
+
+enum CErr {
+  Missing;
+  Conflict;
+}
+
+rule Incr(id: CounterId, by: N): Result<N, CErr> {
+  intent { "把计数器加 by，返回新的值。" }
+
+  context { c_before = db.Counter.get(id); }
+
+  contract {
+    requires(by >= 1);
+    ensures(result.is_ok() implies c_after.n == c_before.n + by);
+  }
+
+  effects {
+    read(db.Counter, by: id);
+    write(db.Counter, by: id, max_rows: 1, versioned);
+  }
+
+  impl @ai {
+    let c = match (c_before) {
+      Some(x) => x,
+      None    => return Err(CErr.Missing),
+    };
+
+    transaction {
+      db.Counter.set_n(id: id, n: c.n + by) or raise CErr.Conflict;
+    } on_abort(err) {
+      return Err(err);
+    }
+
+    return Ok(c.n + by);
+  }
+}

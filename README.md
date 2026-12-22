@@ -34,6 +34,14 @@ AI 写代码的瓶颈，已经从「能不能写出来」变成「写出来的�
 
 ## 快速开始
 
+想直接看效果？一条命令跑通整条工具链（检查 → 契约 → 视图 → 编译 → 运行 → SQLite 持久化 → 契约测试 → 覆盖率）：
+
+```bash
+bash demo/run.sh
+```
+
+Demo 源码在 [`demo/ledger.heng`](demo/ledger.heng)（库存预占 + 账户扣款）与 [`demo/counter.heng`](demo/counter.heng)（持久化演示）。
+
 环境：Rust 1.98 及以上。
 
 ```bash
