@@ -47,15 +47,13 @@ pub fn check_types(facts: &ProgramFacts, diags: &mut Vec<Diagnostic>) {
                     ));
                 }
             }
-            TypeFactKind::Id { entity } => {
-                if !table.schemas.iter().any(|s| s == entity) {
-                    diags.push(Diagnostic::error(
-                        codes::E503_UNDECLARED_NAME,
-                        &decl.name,
-                        decl.line,
-                        format!("Id<{}> 引用的实体未在 schema 中声明", entity),
-                    ));
-                }
+            TypeFactKind::Id { entity } if !table.schemas.iter().any(|s| s == entity) => {
+                diags.push(Diagnostic::error(
+                    codes::E503_UNDECLARED_NAME,
+                    &decl.name,
+                    decl.line,
+                    format!("Id<{}> 引用的实体未在 schema 中声明", entity),
+                ));
             }
             _ => {}
         }

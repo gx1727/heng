@@ -2,6 +2,7 @@
 
 pub mod analysis;
 pub mod ast;
+pub mod cache;
 pub mod checks;
 pub mod codegen;
 pub mod coverage;
