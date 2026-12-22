@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use hengc::analysis::{classify, rule_param_intervals, Verdict};
 use hengc::ast::ProgramAst;
-use hengc::diagnostic::{Diagnostic, Severity};
+use hengc::diagnostic::Severity;
 use hengc::lexer::Lexer;
 use hengc::parser::Parser;
 
