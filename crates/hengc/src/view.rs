@@ -335,6 +335,59 @@ pub fn impl_markdown(views: &[ImplView]) -> String {
     out
 }
 
+/// 变更影响分析结果。
+#[derive(Debug, Clone)]
+pub struct Impact {
+    pub changed: String,
+    pub affected: Vec<String>,
+    pub details: Vec<String>,
+}
+
+/// 哪些 rule 依赖给定的实体/状态/类型。
+///
+/// `changed` 可以是实体名（`Sku`）、状态名或类型名。
+pub fn impact_of(hir: &HirProgram, changed: &str) -> Impact {
+    let mut affected: Vec<String> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
+    for r in &hir.rules {
+        let mut reasons: Vec<String> = Vec::new();
+        // context 读取
+        for c in &r.context {
+            if c.entity.as_deref() == Some(changed) {
+                reasons.push(format!("读取 db.{}", changed));
+            }
+        }
+        // 写操作
+        for w in crate::checks::extract::collect_db_calls(&r.body) {
+            if w.entity == changed {
+                reasons.push(format!("写入 db.{}", changed));
+            }
+        }
+        // 状态跃迁
+        for t in crate::checks::extract::collect_transition_calls(&r.body) {
+            let base = t.target_state.split('.').next().unwrap_or("");
+            if base == changed {
+                reasons.push(format!("状态跃迁 {}", t.target_state));
+            }
+        }
+        // 类型引用
+        for p in &r.params {
+            if p.ty == changed {
+                reasons.push(format!("参数 {}: {}", p.name, changed));
+            }
+        }
+        if !reasons.is_empty() {
+            affected.push(r.name.clone());
+            details.push(format!("{} ← {}", r.name, reasons.join("、")));
+        }
+    }
+    Impact {
+        changed: changed.to_string(),
+        affected,
+        details,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +474,35 @@ rule R(sku_id: SkuId, qty: Qty): Result<Int, String> {
         let a = impl_markdown(&[impl_view(&h, "R", &std::collections::HashSet::new()).unwrap()]);
         let b = impl_markdown(&[impl_view(&h, "R", &std::collections::HashSet::new()).unwrap()]);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn impact_lists_rules_depending_on_entity() {
+        let h = hir(SRC);
+        let imp = impact_of(&h, "Sku");
+        assert!(
+            imp.affected.contains(&"R".to_string()),
+            "{:?}",
+            imp.affected
+        );
+    }
+
+    #[test]
+    fn impact_of_unknown_name_is_empty() {
+        let h = hir(SRC);
+        let imp = impact_of(&h, "Nothing");
+        assert!(imp.affected.is_empty());
+    }
+
+    #[test]
+    fn impact_reports_type_dependency() {
+        let h = hir(SRC);
+        let imp = impact_of(&h, "SkuId");
+        assert!(
+            imp.affected.contains(&"R".to_string()),
+            "{:?}",
+            imp.affected
+        );
     }
 
     #[test]
