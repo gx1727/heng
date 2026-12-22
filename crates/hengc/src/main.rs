@@ -47,6 +47,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut out_dir: Option<String> = None;
     let mut db_mode: Option<String> = None;
     let mut tests_path: Option<String> = None;
+    let mut features: Vec<String> = Vec::new();
     let mut rule_name: Option<String> = None;
     let mut rule_in: Option<String> = None;
     while idx < args.len() && args[idx].starts_with("--") {
@@ -67,6 +68,14 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 idx += 1;
                 let v = args.get(idx).ok_or_else(|| "--out 需要取值".to_string())?;
                 out_dir = Some(v.clone());
+                idx += 1;
+            }
+            "--features" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--features 需要取值".to_string())?;
+                features.push(v.clone());
                 idx += 1;
             }
             "--tests" => {
@@ -159,7 +168,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     .unwrap_or_else(|| DEFAULT_OUT_DIR.to_string()),
             );
             let mode = db_mode.clone().unwrap_or_else(|| "memory".to_string());
-            run_spec_test(&hir, &dir, &mode)
+            run_spec_test(&hir, &dir, &mode, &features)
         }
         "coverage" => {
             let programs = load_programs(&paths)?;
@@ -462,6 +471,7 @@ fn run_spec_test(
     hir: &hengc::hir::HirProgram,
     dir: &Path,
     db_mode: &str,
+    features: &[String],
 ) -> Result<ExitCode, String> {
     // 生成项目（若已存在则只更新测试文件）。
     let srcs: Vec<PathBuf> = Vec::new();
@@ -472,9 +482,28 @@ fn run_spec_test(
             dir.display()
         ));
     }
-    let tests = hengc::spectest::generate_spec_tests(hir);
+    let with_props = features.iter().any(|f| f == "proptest");
+    let tests = if with_props {
+        hengc::spectest::generate_spec_tests_with_props(hir)
+    } else {
+        hengc::spectest::generate_spec_tests(hir)
+    };
     std::fs::create_dir_all(dir.join("tests")).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("tests/spec_generated.rs"), tests).map_err(|e| e.to_string())?;
+    // 开启属性测试时给项目加 proptest 依赖与特性。
+    if with_props {
+        let manifest_path = dir.join("Cargo.toml");
+        let manifest = std::fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+        let updated = if manifest.contains("[features]") {
+            manifest
+        } else {
+            format!(
+                "{}\n[features]\nproptest = [\"dep:proptest\"]\n\n[dev-dependencies]\nproptest = \"1\"\n",
+                manifest
+            )
+        };
+        std::fs::write(&manifest_path, updated).map_err(|e| e.to_string())?;
+    }
 
     // 运行测试。
     let manifest = dir.join("Cargo.toml");

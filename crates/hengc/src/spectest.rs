@@ -24,8 +24,18 @@ pub fn contract_marks(hir: &HirProgram) -> Vec<String> {
     out
 }
 
-/// 生成测试文件内容。
+/// 生成测试文件内容（不含属性测试）。
 pub fn generate_spec_tests(hir: &HirProgram) -> String {
+    generate_spec_tests_inner(hir, false)
+}
+
+/// 生成测试文件内容（含属性测试，需要 `proptest` 依赖）。
+pub fn generate_spec_tests_with_props(hir: &HirProgram) -> String {
+    generate_spec_tests_inner(hir, true)
+}
+
+/// 生成测试文件内容。`with_props` 为真时额外生成属性测试。
+pub fn generate_spec_tests_inner(hir: &HirProgram, with_props: bool) -> String {
     let mut out = String::new();
     out.push_str("// 由 hengc spec test 自动生成，请勿手工修改。\n");
     out.push_str("use heng_app::app::*;\n\n");
@@ -38,7 +48,135 @@ pub fn generate_spec_tests(hir: &HirProgram) -> String {
     for r in &hir.rules {
         out.push_str(&tests_for_rule(hir, r));
     }
+    if with_props {
+        for r in &hir.rules {
+            out.push_str(&property_tests_for_rule(hir, r));
+        }
+    }
     out
+}
+
+/// 属性测试：对带 ensures 的 rule 做随机输入。
+fn property_tests_for_rule(hir: &HirProgram, r: &HirRule) -> String {
+    // 有数值参数才值得做随机输入。
+    let has_numeric = r.params.iter().any(|p| {
+        let base = p.ty.split('<').next().unwrap_or(&p.ty);
+        is_numeric(hir, base)
+    });
+    if !has_numeric {
+        return String::new();
+    }
+    let mut out = String::new();
+    let fn_name = snake(&r.name);
+    out.push_str(
+        "#[cfg(feature = \"proptest\")]
+",
+    );
+    out.push_str(
+        "mod props {
+",
+    );
+    out.push_str(
+        "    use proptest::prelude::*;
+",
+    );
+    out.push_str(
+        "    use heng_app::app::*;
+
+",
+    );
+    out.push_str(
+        "    fn make_backend() -> std::rc::Rc<std::cell::RefCell<dyn heng_app::runtime::Backend>> {
+",
+    );
+    out.push_str("        std::rc::Rc::new(std::cell::RefCell::new(heng_app::runtime::MemoryBackend::new(heng_app::app::schema())))
+            as std::rc::Rc<std::cell::RefCell<dyn heng_app::runtime::Backend>>
+    }
+
+");
+    out.push_str(
+        "    proptest! {
+",
+    );
+    out.push_str(&format!(
+        "        #[test]
+        fn {}_property(
+",
+        fn_name
+    ));
+    // 参数：数值参数用 proptest 范围生成。
+    for p in &r.params {
+        let base = p.ty.split('<').next().unwrap_or(&p.ty);
+        if is_numeric(hir, base) {
+            out.push_str(&format!(
+                "            {} in 1i64..1000,
+",
+                p.name
+            ));
+        }
+    }
+    out.push_str(
+        "        ) {
+",
+    );
+    out.push_str(
+        "            let backend = make_backend();
+",
+    );
+    out.push_str(
+        "            let mut app = heng_app::app::App::new(backend);
+",
+    );
+    for seed in seed_statements(hir, r) {
+        out.push_str(&seed);
+    }
+    out.push_str(&format!(
+        "            let mut ctx = heng_app::app::{}Ctx::new(&mut app);
+",
+        pascal(&fn_name)
+    ));
+    let args: Vec<String> = r
+        .params
+        .iter()
+        .map(|p| {
+            let base = p.ty.split('<').next().unwrap_or(&p.ty);
+            if is_numeric(hir, base) {
+                format!("{} as i64", p.name)
+            } else {
+                default_value(hir, &p.ty)
+            }
+        })
+        .collect();
+    out.push_str(&format!(
+        "            let _ = heng_app::app::{}(&mut ctx{});
+",
+        fn_name,
+        if args.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", args.join(", "))
+        }
+    ));
+    out.push_str(
+        "        }
+    }
+}
+
+",
+    );
+    out
+}
+
+/// 类型是否是数值（可做 proptest 随机生成）。
+fn is_numeric(hir: &HirProgram, base: &str) -> bool {
+    if matches!(base, "Int" | "UInt" | "Decimal") {
+        return true;
+    }
+    hir.types
+        .iter()
+        .find(|t| t.name == base)
+        .map(|t| !matches!(t.kind, HirTypeKind::Id { .. }))
+        .unwrap_or(false)
 }
 
 /// 一个生成的测试用例：名字、实参列表、是否应 panic。
@@ -374,6 +512,13 @@ mod tests {
         let code = generate_spec_tests(&h);
         assert!(code.contains("fn r_state_transitions"), "{}", code);
         assert!(code.contains("S::A"), "{}", code);
+    }
+
+    #[test]
+    fn property_tests_are_optional() {
+        let h = hir("type Qty = Int; rule R(qty: Qty) { impl @ai { } }");
+        assert!(!generate_spec_tests(&h).contains("proptest!"));
+        assert!(generate_spec_tests_with_props(&h).contains("proptest!"));
     }
 
     #[test]
