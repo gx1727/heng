@@ -10,7 +10,7 @@ Heng is a general-purpose programming language for **human + AI development**. B
 
 [中文](README.md) · [Design Overview](docs/design/overview.md) · [v0.1 Language Spec (Chinese)](docs/design/spec-v0.1.md) · [Implementation Plans (Chinese)](docs/plans/)
 
-> **Status: v0.1 prototype.** M0–M2 are complete. M3 (the AI feedback loop) is in progress: contract coverage, failure context, and rule-template generation have landed; Spec-to-Test is not implemented yet.
+> **Status: v0.1 prototype.** M0–M4 are complete (see [Status and roadmap](#status-and-roadmap)). User manual: [docs/guide.md](docs/guide.md) (Chinese).
 
 ## Why Heng
 
@@ -28,7 +28,11 @@ The prototype currently provides:
 - **Frontend and HIR**: refined `type`s, `schema` entities, `enum`, `state` machines with legal transitions, and `rule` blocks (`intent` / `idempotency` / `context` / `contract` / `effects` / `impl`) plus `transaction` blocks.
 - **Static checking**: all 15 diagnostic codes in the v0.1 spec (`E101`, `W102`, `W103`, `W104`, `E201`, `E202`, `E301`, `E401`–`E405`, `E501`–`E503`), covering illegal transitions, undeclared effects, early returns inside transactions, unverifiable or under-covered contracts, and contradictory or redundant `requires`.
 - **Runtime and codegen**: Rust backend, in-memory / SQLite / PostgreSQL storage backends, optimistic locking (`expected_version`), transactions with `on_abort` rollback, outbox enqueueing, and contract assertion context.
-- **CLI**: `hengc check`, `hengc contract`, `hengc coverage`, `hengc build`, and `hengc new rule`, with deterministic JSON output for diagnostics and reports.
+- **AI loop**: `hengc new rule` skeletons, `hengc coverage` (computed from real test artifacts via `// hengc-contract:` marks), `hengc spec test` (contract-derived boundary tests), `--fill` gap-only generation, `--features proptest` property tests.
+- **Dual views & impact**: `hengc view` (`arch` for humans / `impl` for AI, with Mermaid state and data-flow diagrams), `hengc impact` (which rules depend on an entity/state/type).
+- **Incremental checking**: `hengc check` with a binary cache (`~/.cache/hengc`), `--stats` / `--no-cache`; incremental results are identical to full runs.
+- **LSP**: `hengc lsp` (diagnostics, completion, definition, hover, document symbols, project-wide cross-file diagnostics).
+- **CLI**: `check`, `contract`, `coverage`, `build`, `spec test`, `new rule`, `view`, `impact`, `lsp`, with deterministic JSON output for diagnostics and reports.
 
 Capabilities not yet implemented are listed in [Status and roadmap](#status-and-roadmap).
 
@@ -186,10 +190,10 @@ See [`examples/`](examples/) for the complete example. `e101_*`, `e201_*`, `e301
 | M0 Foundation | cargo workspace, frontend skeleton, `hengc check`, initial diagnostics | Done |
 | M1 Static guardrails | refined types, state machines, effects allow-list, contract verifiability, full diagnostic codes | Done |
 | M2 Executable | HIR, Rust codegen, transactions / optimistic locking / outbox, memory and SQLite backends, native binary | Done |
-| M3 AI loop | JSON diagnostics, contract coverage, failure context, contract skeleton generation, Spec-to-Test | In progress: first four done, Spec-to-Test pending |
-| M4 Experience | Incremental checking (< 300 ms target), dual views, LSP skeleton | Planned |
+| M3 AI loop | JSON diagnostics, contract coverage, failure context, contract skeleton generation, Spec-to-Test, gap-filling tests | Done |
+| M4 Experience | Incremental checking (binary cache), dual views, impact analysis, LSP (with project index) | Done |
 
-Capabilities described in the design but not yet implemented include Spec-to-Test (`hengc spec test`), dual views (`hengc view`), LSP, incremental checking, `function` declarations, and module imports. The [design overview](docs/design/overview.md) and [v0.1 spec](docs/design/spec-v0.1.md) (both in Chinese) are authoritative.
+Not yet implemented from the design: `function` declarations, module `import`, loop/closure expressions, user-defined generics and traits. The [design overview](docs/design/overview.md) and [v0.1 spec](docs/design/spec-v0.1.md) (both in Chinese) are authoritative.
 
 ## Development
 

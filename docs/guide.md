@@ -1,0 +1,632 @@
+# Heng 使用手册
+
+> 面向使用者的手册：从安装到跑通第一条 rule，再到命令参考、存储后端、AI 协同工作流与常见问题。
+> 语言定义以 [v0.1 语言规范草案](design/spec-v0.1.md) 为准；设计取舍见 [设计总纲](design/overview.md)。
+
+## 目录
+
+- [0. 60 秒看效果](#0-60-秒看效果)
+- [1. 安装](#1-安装)
+- [2. 第一个程序](#2-第一个程序)
+- [3. 语言速查](#3-语言速查)
+- [4. 契约怎么写](#4-契约怎么写)
+- [5. 命令参考](#5-命令参考)
+- [6. 存储后端](#6-存储后端)
+- [7. 运行时契约断言](#7-运行时契约断言)
+- [8. AI 协同工作流](#8-ai-协同工作流)
+- [9. 诊断码表](#9-诊断码表)
+- [10. 双视图 / 变更影响 / LSP](#10-双视图--变更影响--lsp)
+- [11. 常见问题与限制](#11-常见问题与限制)
+
+---
+
+## 0. 60 秒看效果
+
+```bash
+bash demo/run.sh
+```
+
+脚本会依次展示：静态检查 → `requires` 分类 → 架构视图 → 变更影响 → 编译成原生二进制并运行 →
+SQLite 持久化（跨进程）→ 契约测试生成 → 覆盖率闭合 → 契约护栏拦截越界副作用。
+
+Demo 源码：[`demo/ledger.heng`](../demo/ledger.heng)（库存预占 + 账户扣款）与
+[`demo/counter.heng`](../demo/counter.heng)（持久化演示）。
+
+---
+
+## 1. 安装
+
+环境：**Rust 1.98 及以上**（`rustc --version` 确认）。
+
+```bash
+git clone git@github.com:gx1727/heng.git
+cd heng
+
+# 安装到 ~/.cargo/bin（若只想临时使用，把下文的 hengc 换成 cargo run -p hengc --）
+cargo install --path crates/hengc
+```
+
+`hengc` 是单个可执行文件，包含全部子命令（见 [§5 命令参考](#5-命令参考)）。
+
+---
+
+## 2. 第一个程序
+
+新建 `hello.heng`：
+
+```heng
+type Qty = Int(min: 0);
+
+schema {
+  Sku {
+    id: Int;
+    qty: Int;
+    version: Int;
+  }
+}
+
+rule AddStock(sku_id: Int, qty: Qty): Result<Int, Int> {
+  intent { "把库存加上 qty，返回新的库存量。" }
+
+  context {
+    sku_before = db.Sku.get(sku_id);
+  }
+
+  contract {
+    requires(qty >= 1);
+    ensures(result.is_ok() implies sku_after.qty == sku_before.qty + qty);
+  }
+
+  effects {
+    read(db.Sku, by: sku_id);
+    write(db.Sku, by: sku_id, max_rows: 1);
+  }
+
+  impl @ai {
+    let sku = match (sku_before) {
+      Some(s) => s,
+      None    => return Err(0),
+    };
+
+    db.Sku.set_qty(id: sku_id, qty: sku.qty + qty);
+
+    return Ok(sku.qty + qty);
+  }
+}
+```
+
+### 2.1 检查
+
+```bash
+hengc check hello.heng
+```
+
+无输出、退出码 0 = 通过。把 `effects` 里那行 `write(db.Sku, ...)` 删掉再检查：
+
+```text
+[line 33] [error] E201_UNDECLARED_EFFECT (AddStock): 写操作 db.Sku.set_qty() 未在 effects 中声明 write(db.Sku)
+```
+
+—— `impl` 里用了 `effects` 没声明的写操作，**编译期**就被拦下。
+
+### 2.2 编译成原生二进制
+
+```bash
+hengc build --out /tmp/hello-out hello.heng
+/tmp/hello-out/target/debug/heng_app
+```
+
+输出：
+
+```text
+=== Heng API 目录 ===
+  type Qty
+  schema Sku { id: Int, qty: Qty, version: Int }
+  rule AddStock(sku_id: Int, qty: Qty)
+rule AddStock => Ok(2)
+Sku: [SkuRow { id: 1, qty: 2, version: 2 }]
+```
+
+`hengc build` 会生成一个**可独立编译的 Rust 项目**（`--out` 指定的目录），并调用 `cargo`：
+默认后端不引入任何依赖；生成项目的 `main` 会先打印 API 目录，再按默认参数把每条 rule 跑一遍
+（上面是种子 `qty=1`、`qty=1` 相加得到 2）。
+
+---
+
+## 3. 语言速查
+
+一个 `.heng` 文件由若干**声明**组成：`type` / `schema` / `enum` / `state` / `rule`。
+
+### 3.1 `type`：精炼类型、领域 ID、别名
+
+```heng
+type Qty     = Int(min: 1, max: 1_000_000);   // 精炼数值（闭区间）
+type Money   = Decimal(cur: CNY, scale: 2, min: 0);
+type SkuId   = Id<Sku>;                        // 领域 ID（零成本 newtype，防混传）
+type Ver     = Int;                            // 别名
+```
+
+- 内置数值 / 文本：`Int`、`UInt`、`Bool`、`String`、`Bytes`、`Decimal`、`Timestamp`、`Duration`。
+- 内置泛型构造器：`Option<T>`、`Result<T, E>`、`List<T>`、`Map<K, V>`、`Id<T>`。
+- **精炼类型是值域保证**：参数类型为 `Int(min: 1)` 时，被调方可假设它 `≥ 1`（见 [§4.3](#43-精炼类型与-requires-的分工)）。
+
+### 3.2 `schema`：表 / 实体字段
+
+```heng
+schema {
+  Sku {
+    id: Int;
+    qty: Int;
+    version: Int;
+  }
+}
+```
+
+- 实体名会生成 `XxxRow` 结构体（`Sku` → `SkuRow`）；字段 `version` 参与乐观锁。
+- 字段类型可以是任意已声明的类型 / 状态 / 枚举 / schema 实体。
+
+### 3.3 `enum`：普通枚举（错误类型等）
+
+```heng
+enum LedgerError {
+  InsufficientBalance;
+  InsufficientStock;
+  Conflict;
+}
+```
+
+### 3.4 `state`：状态机与合法跃迁
+
+```heng
+state ReservationStatus {
+  Pending;
+  Reserved;
+  Released;
+
+  transitions {
+    Pending  -> Reserved;
+    Pending  -> Released;
+    Reserved -> Released;
+  }
+}
+```
+
+状态跃迁必须经由 `transition(...)`，目标不在 `transitions` 里会在**编译期**报 `E101`。
+
+### 3.5 `rule`：业务规则单元
+
+`rule` 是语言的核心构造，由六块组成：
+
+```heng
+rule ReserveStock(sku_id: SkuId, order_id: OrderId, qty: Qty): Result<ReservationStatus, LedgerError> {
+  intent { "…人读：这条规则要干什么…" }          // 给人看的意图
+
+  idempotency {                                   // 幂等键与重放策略
+    key: (order_id, sku_id);
+    replay: return_previous_result;
+  }
+
+  context {                                       // 只读快照（不可有副作用）
+    sku_before = db.Sku.get(sku_id);
+  }
+
+  contract {                                      // 契约三段式
+    requires(qty >= 1);
+    checks { sku_before.is_some(); }
+    ensures(result.is_ok() implies
+      sku_after.available_qty == sku_before.available_qty - qty);
+  }
+
+  effects {                                       // 能力白名单：能碰什么
+    read(db.Sku, by: sku_id);
+    write(db.Sku, by: sku_id, max_rows: 1, versioned);
+    emit(event.StockReserved(order_id, sku_id, qty), delivery: outbox);
+  }
+
+  impl @ai { …实现… }                             // 可以由 AI 生成/重写的部分
+}
+```
+
+关键约定：
+
+- `idempotency` 必须声明在 `context` 之前（否则 `E403`）。
+- `context` 只能读，不能写/初始化（否则 `E402`）。
+- `impl` 里任何写操作/事件都必须在 `effects` 里声明（否则 `E201`）；出现 `all`/`many` 这类范围写报 `E202`。
+- `effects` 声明了 `write` 但 `contract` 没有 `ensures` → 警告 `W103`。
+
+### 3.6 `impl` 里可写的语句
+
+```heng
+let sku = match (sku_before) {          // match（分支体可以是表达式，也可以是语句）
+  Some(s) => s,
+  None    => return Err(LedgerError.InsufficientStock),
+};
+
+db.Sku.set_available_qty(id: sku_id, available_qty: sku.available_qty - qty)
+  or raise LedgerError.Conflict;        // 失败即 raise（事务内触发回滚）
+
+let next = sku.available_qty.checked_sub(qty) or {   // or { ... } 块
+  return Err(LedgerError.InsufficientStock);
+};
+
+transaction {                            // 原子块：失败 → 回滚
+  db.Sku.set_available_qty(id: sku_id, available_qty: next) or raise LedgerError.Conflict;
+  outbox.enqueue(event.StockReserved(order_id, sku_id, qty)) or raise LedgerError.Conflict;
+  transition(ReservationStatus.Pending, ReservationStatus.Reserved, expected_version: sku.version);
+} on_abort(err) {                        // 回滚出口（缺了报 E301）
+  return Err(err);
+}
+
+return Ok(ReservationStatus.Reserved);
+```
+
+单条语句语义要点：
+
+| 写法 | 含义 |
+|---|---|
+| `expr or raise E` | db 调用：`Result` → `map_err` 转成 `E`；其它：`Option` → `ok_or(E)` |
+| `expr or { … }` | 失败进入块（`Err`/`None`） |
+| `raise E`（语句） | 在 `transaction` 内触发回滚 |
+| `transaction { … } on_abort(e) { … }` | 原子块；块内**禁止 `return`**（`E301`），只允许 `raise` |
+| `transition(cur, State.Variant, expected_version: v)` | 合法跃迁守卫（运行时校验 + 编译期 `E101`） |
+| `db.<Entity>.<op>(name: value, …)` | 表操作；`get` 读、`set_*`/`insert` 写 |
+| `outbox.enqueue(event.<Name>(…))` | outbox 入队（需在 `effects` 声明 `emit`） |
+| `Ok(x)` / `Err(e)` | `Result` 构造（`Err`/`Ok` 是大写路径） |
+
+> 命名约定：大写开头是类型/枚举路径（`ReservationStatus.Reserved` → Rust `ReservationStatus::Reserved`），
+> 小写开头是局部变量（`sku.available_qty` 是字段访问）。
+
+---
+
+## 4. 契约怎么写
+
+### 4.1 三段式
+
+| 段 | 含义 | 检查时机 |
+|---|---|---|
+| `requires(...)` | **调用前提**——调用方必须满足 | 静态（常量）→ 否则运行时断言（入口） |
+| `checks { … }` | **业务前置条件**——依赖数据，入口断言 | 运行时 |
+| `ensures(result.is_ok() implies …)` | **成功后的不变量** | 运行时（提交前） |
+| `ensures(result.is_err() implies …)` | **失败路径也必须守住的不变量** | 运行时 |
+
+### 4.2 `*_before` 与 `*_after`
+
+- `context` 里的每个绑定 `X_before` 是**进入 rule 时刻**的只读快照（编译期被克隆一份，实现里随便用）。
+- `X_after.<field>` 的值**由编译器从写调用的同名具名参数合成**：
+
+```heng
+db.Sku.set_available_qty(id: sku_id, available_qty: next_qty)   // 参数 available_qty
+ensures(result.is_ok() implies sku_after.available_qty == sku_before.available_qty - qty)
+```
+
+其中 `sku_after.available_qty` 即 `next_qty`。规则：
+
+- `ensures` 引用了 `X_after` 但 `impl` 没有对实体 `X` 的写操作 → **`E405`**（after 值无从合成）。
+- 引用了 `X_after.field`，但写调用的具名参数里没有 `field` → **`E401`**（不可验证）。
+- 失败路径（`result.is_err()`）的 `ensures` 没有引用任何 `*_before` → **`E401`**。
+
+### 4.3 精炼类型与 `requires` 的分工
+
+- **精炼类型 = 全域不变量**：任何该类型的值都满足（如 `Int(min: 1)`）。
+- **`requires` = 本次调用的额外前提**：入口做运行时断言。
+
+于是 `hengc contract` 能静态分类每条 `requires`：
+
+```bash
+$ hengc contract demo/ledger.heng
+ReserveStock | requires(qty >= 1) | runtime (line 77)
+PayOrder     | requires(amount >= 1) | runtime (line 135)
+```
+
+| 判定 | 含义 | 诊断 |
+|---|---|---|
+| `satisfied` | 被参数类型区间**完全蕴含**（冗余前提） | `W104` 警告 |
+| `unsatisfiable` | 与类型区间**矛盾**（前提永不成立） | `E404` 错误（退出码 1） |
+| `runtime` | 静态不可判定 → 运行时断言 | 无 |
+
+---
+
+## 5. 命令参考
+
+| 命令 | 作用 | 退出码 |
+|---|---|---|
+| `hengc check [--format text\|json] [--no-cache] [--stats] <文件>...` | 纯前端静态检查（不调 cargo、不连库） | 0 通过 / 1 有 error / 2 用法错误 |
+| `hengc contract [--format text\|json] <文件>...` | `requires` 前提分类 | 0 / 1（存在 unsatisfiable）/ 2 |
+| `hengc coverage [--format text\|json] [--tests <文件或目录>] <文件>...` | 契约覆盖率报告（给 `--tests` 才算真实覆盖率） | 0 / 2 |
+| `hengc build [--out <目录>] [--db memory\|sqlite\|postgres] <文件>...` | 生成 Rust 项目并 `cargo build`，产出原生二进制 | 0 / 1（生成代码编译失败）/ 2 |
+| `hengc spec test [--out <目录>] [--features proptest] [--fill <文件或目录>] <文件>...` | 从契约生成测试并跑 `cargo test`（需先 `build`） | 0 / 1（测试失败）/ 2 |
+| `hengc new rule --name <名字> [--in <目录>]` | 生成零诊断的 rule 契约骨架（不覆盖已有文件） | 0 / 2 |
+| `hengc view [--mode arch\|impl] [--rule <名字>] [--tests <路径>] <文件>...` | 双视图（Markdown + Mermaid） | 0 / 2 |
+| `hengc impact <实体\|状态\|类型> [--format text\|json] <文件>...` | 变更影响分析 | 0 / 2 |
+| `hengc lsp` | 语言服务器（stdio） | 0（exit 通知后） |
+
+### 5.1 `check`
+
+```bash
+hengc check a.heng b.heng        # 文本输出
+hengc check --format json a.heng # JSON（字段：code / severity / rule / line / message）
+hengc check --stats a.heng       # stderr 附带「文件数、缓存命中、重算数、耗时」
+hengc check --no-cache a.heng    # 关闭增量缓存
+```
+
+- 无参数时递归检查当前目录下的 `*.heng`。
+- **选项（`--format` / `--out` / `--db` 等）要写在位置参数之前**（如 `hengc impact --format json Sku app.heng`）。
+- 诊断**确定性排序**（line → code → rule → message），同一输入输出逐字节一致。
+- 缓存位于 `~/.cache/hengc/<项目路径哈希>/cache.hgc`（二进制）。**增量结果与全量逐条相同**。
+
+### 5.2 `contract`
+
+```bash
+hengc contract demo/ledger.heng
+hengc contract --format json demo/ledger.heng
+```
+
+### 5.3 `coverage`
+
+```bash
+hengc coverage demo/ledger.heng                  # 静态可判定的部分（写覆盖）+ 未覆盖提示
+hengc coverage --tests /tmp/out/tests demo/ledger.heng   # 按真实测试产物计算 requires/跃迁覆盖率
+```
+
+- `--tests` 可给**文件或目录**（目录会聚合所有 `.rs`）。
+- 输出的 `uncovered` 每项都直接给出「补一个用例：`// hengc-contract: …`」。
+- 不传 `--tests` 时不会谎报：`requires_covered` 一律 0。
+
+### 5.4 `build`
+
+```bash
+hengc build --out /tmp/out hello.heng                     # 内存后端（默认，零依赖）
+hengc build --db sqlite   --out /tmp/out hello.heng       # SQLite（rusqlite，bundled）
+hengc build --db postgres --out /tmp/out hello.heng       # PostgreSQL（postgres 0.19）
+```
+
+- 默认输出目录 `heng-out/`；产物在 `<out>/target/debug/heng_app`。
+- 生成项目结构：`src/lib.rs`（`pub mod app; pub mod runtime;` + 可选后端）、`src/main.rs`、`src/app.rs`、
+  `src/runtime.rs`（+ `runtime_sqlite.rs` / `runtime_pg.rs`）。
+- 构建优先 `cargo --offline`，失败再联网。
+
+### 5.5 `spec test`
+
+```bash
+# 先在 build 出的项目上从契约生成测试并运行
+hengc spec test --out /tmp/out hello.heng
+
+# 只补缺口：读已有测试，只生成未被覆盖的契约用例
+hengc spec test --fill /tmp/out/tests --out /tmp/out hello.heng
+
+# 可选属性测试（需要 proptest）
+hengc spec test --features proptest --out /tmp/out hello.heng
+```
+
+生成的测试位于 `<out>/tests/spec_generated.rs`，包含：
+参数边界用例、`requires` 越界（`#[should_panic]`）、状态跃迁用例；
+每个用例带 `// hengc-contract: <标记>` 注释（供 `coverage --tests` 统计）。
+`--fill` 是幂等的：缺口补完之后再跑不会生成任何用例。
+
+### 5.6 `new rule`
+
+```bash
+hengc new rule --name ShipOrder --in examples
+```
+
+生成 `examples/ShipOrder.heng`：带 `intent` / `idempotency` / `context` / `contract` / `effects` / `impl` 骨架与 TODO 注释，
+**通过自身检查器零诊断**；文件已存在时报错且不覆盖。模板末尾会附上目录里可用的类型与 schema 清单。
+
+### 5.7 `view` / `impact` / `lsp`
+
+见 [§10](#10-双视图--变更影响--lsp)。
+
+---
+
+## 6. 存储后端
+
+| `--db` | 驱动 | 环境变量 | 说明 |
+|---|---|---|---|
+| `memory`（默认） | 无（零依赖） | — | 进程内；事务靠 undo 日志回滚 |
+| `sqlite` | `rusqlite`（bundled） | `HENG_DB_PATH`（默认 `heng.db`） | 文件持久化；`BEGIN`/`COMMIT`/`ROLLBACK`；`UPDATE … WHERE id = ? AND version = ?` |
+| `postgres` | `postgres = "0.19"` | `HENG_PG_URL`（默认 `host=localhost port=55432 user=postgres password=heng dbname=heng` 的本地 demo 值） | 真 PG 类型（BIGINT / TEXT / BOOLEAN） |
+
+```bash
+# SQLite
+hengc build --db sqlite --out /tmp/out hello.heng
+HENG_DB_PATH=/tmp/heng.db /tmp/out/target/debug/heng_app
+
+# PostgreSQL
+hengc build --db postgres --out /tmp/out hello.heng
+HENG_PG_URL="host=localhost port=5432 user=postgres password=postgres dbname=heng" \
+  /tmp/out/target/debug/heng_app
+```
+
+- 首次 `--db sqlite` / `--db postgres` 构建会拉取驱动依赖（需要网络；`rusqlite` 下载后离线可编译）。
+- 三种后端共享同一套 `Backend` 抽象：`get / insert / update / rows / begin / commit / rollback`。
+- 乐观锁：`update` 传 `expected_version`；版本不符 → `DbError::Conflict`。
+- `TableSchema` 的列带类型（`ColumnTy::BigInt / Text / Bool`）——SQLite 忽略它，PostgreSQL 用它建真列。
+
+---
+
+## 7. 运行时契约断言
+
+契约断言失败会 `panic`，**消息里带上下文**（rule 名、阶段、快照 / 参数），可以直接喂回 AI：
+
+```text
+契约被违反: check violated: acct_before.balance >= amount
+| 上下文: rule=PayOrder phase=checks before=Some(AccountRow { id: AccountId(1), balance: 0, version: 2 })
+```
+
+```text
+契约被违反: requires violated: qty >= 100 | 上下文: rule=R phase=requires params=1
+```
+
+- `requires` 阶段：上下文含 `params=…`。
+- `checks` / `ensures` 阶段：上下文含 `before=…`（`context` 绑定的快照）。
+- 在 `transaction` 里 `raise` 会回滚：事务内做过的写入被撤销后再走 `on_abort`。
+
+---
+
+## 8. AI 协同工作流
+
+推荐循环（人的部分是 `intent` / `contract` / `effects`，AI 的部分是 `impl`）：
+
+```bash
+# 1) 契约先行：生成骨架
+hengc new rule --name ReserveStock --in myproj/
+
+# 2) 人补齐 intent / contract / effects；AI 写 impl @ai
+
+# 3) 快速反馈（毫秒级，AI 高频调用；JSON 便于工具消费）
+hengc check --format json myproj/ReserveStock.heng
+
+# 4) 静态分析契约前提
+hengc contract myproj/ReserveStock.heng
+
+# 5) 编译 + 跑
+hengc build --out /tmp/out myproj/*.heng
+/tmp/out/target/debug/heng_app
+
+# 6) 从契约生成测试并运行
+hengc spec test --out /tmp/out myproj/*.heng
+
+# 7) 覆盖率：还有哪些契约没被测到
+hengc coverage --tests /tmp/out/tests myproj/*.heng
+
+# 8) 只补缺口
+hengc spec test --fill /tmp/out/tests --out /tmp/out myproj/*.heng
+```
+
+- 所有会输出「结果」的命令都支持 `--format json`（`check` / `contract` / `coverage` / `impact`）。
+- 诊断消息为中文、诊断码为英文；JSON 字段名英文。
+- 契约断言失败时 panic 带上下文（见 §7），可直接作为 AI 的下一轮输入。
+
+---
+
+## 9. 诊断码表
+
+| 码 | 级别 | 触发条件 | 纠正方向 |
+|---|---|---|---|
+| `E101_INVALID_TRANSITION` | ERROR | `transition` 目标不在 `state.transitions` 合法集合 | 修正目标状态或补声明 |
+| `W102_MISSING_CONCURRENCY_GUARD` | WARN | `transition` 缺 `expected_version` 或 `when` 守卫 | 补并发守卫 |
+| `W103_MISSING_ENSURES` | WARN | 声明了 `write` 效果但 `contract` 缺 `ensures` | 补写后不变量 |
+| `W104_REQUIRES_REDUNDANT` | WARN | `requires` 被参数类型区间完全蕴含 | 删冗余前提或用更强类型 |
+| `E201_UNDECLARED_EFFECT` | ERROR | 用了 `effects` 没声明的读/写/事件 | 在 `effects` 中声明 |
+| `E202_EFFECT_SCOPE_EXCEEDED` | ERROR | `all` / `many` 等范围写操作 | 收敛为单行/受控写 |
+| `E301_UNSAFE_TRANSACTION_EXIT` | ERROR | `transaction` 块内 `return`，或缺 `on_abort` | 改用 `raise` + 补 `on_abort` |
+| `E401_CONTRACT_UNVERIFIABLE` | ERROR | `ensures` 的 after 字段无法合成 / 失败路径未保持 before | 对齐写调用参数；保留 `*_before` |
+| `E402_CONTEXT_SIDE_EFFECT` | ERROR | `context` 中出现写/初始化操作 | context 只做只读快照 |
+| `E403_IDEMPOTENCY_ORDER` | ERROR | `idempotency` 位置/`key`/`replay` 不合法 | 提前声明、key 在签名内、`replay: return_previous_result` |
+| `E404_REQUIRES_UNSATISFIABLE` | ERROR | `requires` 与类型区间矛盾，永不成立 | 修正前提或放宽类型 |
+| `E405_AFTER_SNAPSHOT_MISSING` | ERROR | `ensures` 引用的 `*_after` 没有对应写操作 | 补写操作或删该 ensures |
+| `E501_TYPE_MISMATCH` | ERROR | 类型别名指向未知类型 | 修正别名目标 |
+| `E502_REFINEMENT_VIOLATION` | ERROR | 字面量默认值违反精炼约束 | 修正默认值或放宽约束 |
+| `E503_UNDECLARED_NAME` | ERROR | 引用了未声明的类型 / 实体 / 名称 | 补齐声明 |
+
+**检查时机分层**（哪些是编译期、哪些是运行时）：
+
+- **编译期**（`hengc check`）：上表全部诊断码 + effects 白名单 + 跃迁合法性 + 事务结构 + requires 分类 + 类型。
+- **运行时**（生成的代码里）：`requires`（runtime 类）、`checks`、`ensures` 断言；`transition` 守卫；乐观锁。
+
+---
+
+## 10. 双视图 / 变更影响 / LSP
+
+### 10.1 `hengc view`：两种读法
+
+```bash
+hengc view demo/ledger.heng               # 架构/契约视图（给人）：意图、签名、状态机、契约、effects、数据流、风险标记
+hengc view --mode impl demo/ledger.heng   # 实现/证据视图（给 AI）：实现要点、触达数据、覆盖率证据、未覆盖项
+hengc view --rule ReserveStock demo/ledger.heng   # 只看一条 rule
+```
+
+- 架构视图**不含实现代码**（`impl` 只以数据流/契约摘要出现），并且内嵌 Mermaid 图（`stateDiagram-v2` / `flowchart`）。
+- 风险标记与 `coverage` 报告同源（未覆盖的写操作 / 未测的 requires / 未测的跃迁）。
+- `--tests <路径>` 可给 impl 视图提供覆盖率证据。
+
+### 10.2 `hengc impact`：改了某名字影响谁
+
+```bash
+hengc impact Sku demo/ledger.heng
+# 变更 Sku 的影响范围：
+#   ReserveStock ← 读取 db.Sku、写入 db.Sku
+
+hengc impact --format json SkuId demo/ledger.heng
+```
+
+按实体的读写、状态跃迁、参数类型引用，列出受影响的 rule 与原因。
+
+### 10.3 `hengc lsp`：编辑器集成
+
+```bash
+hengc lsp     # JSON-RPC over stdio（LSP 3.17 子集）
+```
+
+支持能力：`textDocument/publishDiagnostics`（含跨文件检查）、`completion`（关键字 + 项目符号）、
+`definition`（跳到类型/状态/schema/rule 声明）、`hover`（rule 显示契约摘要）、`documentSymbol`（大纲）。
+`initialize` 时按 `rootUri` 扫描 `.heng` 建立项目索引；文档变更后重算并推送所有已打开文档的诊断。
+
+---
+
+## 11. 常见问题与限制
+
+**Q：生成的 `heng_app` 为什么只打印 API 目录并跑一遍 rule？**
+A：v0.1 的生成入口是「演示入口」（`print_api()` + `run_demo()`）：种一行默认数据，按默认参数调每条 rule。
+它用来展示「源码 → 编译 → 契约断言 → 事务 → 存储」的完整链路；要作为业务服务使用还需要自定义入口（后续版本）。
+
+**Q：为什么 `ensures` 里的 `sku_after.field` 老报 E405 / E401？**
+A：`*_after` 的值是从**写调用的具名参数**合成的。写调用里没有同名参数（如
+`set_available_qty(available_qty: x)` 的 `available_qty`）就会报 E401；连写操作都没有就是 E405。
+
+**Q：`requires` 为什么和类型约束报 W104 冗余？**
+A：精炼类型是**值域保证**。`type Q = Int(min: 1)` 已经保证 `q >= 1`，再写 `requires(q >= 1)` 就是冗余。
+要么删掉算是，要么把类型放宽（如 `Int(min: 0)`）让 requires 成为「本次调用的额外前提」。
+
+**Q：`hengc check` 的缓存会让我看到旧诊断吗？**
+A：不会。缓存按「文件内容哈希」命中，且**增量结果与全量逐条相同**（有测试锁定）。也可以用 `--no-cache`。
+缓存目录 `~/.cache/hengc/<项目哈希>/cache.hgc` 可随时删除。
+
+**Q：`spec test` 报「没有 Cargo.toml」？**
+A：`spec test` 在 `hengc build` 生成的项目里工作。先 `hengc build --out <目录> …`，再对同一 `--out` 跑 `spec test`。
+
+**当前语言限制（v0.1）**
+
+- 表达式层：没有 `while`/`for` 循环、闭包、字符串插值；`if` / `match` 可用。
+- 没有用户自定义泛型函数 / trait（只有内置泛型构造器 `Option`/`Result`/`List`/`Map`/`Id`）。
+- 没有模块 `import`（单文件或同批文件共用一套声明）。
+- 精炼类型在生成代码里是 `i64` 别名（`Quantity` 与 `StockQty` 在类型层不区分）；领域 ID 是真正的 newtype。
+- `transition(...)` 的目标状态请写**限定名**（`State.Variant`）——契约标记按 `State.Variant` 匹配。
+
+---
+
+## 12. 仓库结构与开发
+
+```text
+.
+├── crates/hengc/           # hengc：前端、静态检查、HIR、代码生成、运行时
+│   ├── src/
+│   │   ├── lexer.rs  ast.rs  parser.rs  expr.rs  hir.rs  facts.rs
+│   │   ├── checks/       # 静态检查（effects/transaction/state/contract/idempotency/requires）
+│   │   ├── analysis/     # requires 蕴含分析（区间判定）
+│   │   ├── codegen.rs    # HIR → Rust 源码
+│   │   ├── runtime.rs    # 生成项目里内嵌的运行时（Backend / Table / 断言）
+│   │   ├── runtime_sqlite.rs / runtime_pg.rs
+│   │   ├── cache.rs cache_codec.rs   # 二进制增量缓存
+│   │   ├── coverage.rs  spectest.rs  template.rs  view.rs  lsp/
+│   │   └── main.rs       # CLI
+│   └── tests/
+├── demo/                   # demo/run.sh + ledger.heng + counter.heng
+├── examples/               # .heng 示例（含错误样例）
+├── docs/
+│   ├── guide.md            # 本手册
+│   ├── design/             # 设计总纲、v0.1 规范草案等
+│   └── plans/              # 里程碑实施计划（历史存档）
+└── README.md / README.en.md
+```
+
+开发：
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+集成测试会实际生成并编译 Rust 项目（含 SQLite 后端）；PostgreSQL 后端测试需要设置 `HENG_PG_URL`，
+未设置时自动跳过。

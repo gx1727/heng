@@ -10,7 +10,7 @@ Heng 是一门面向 **人 + AI 协同开发** 的通用编程语言。它把业
 
 [English](README.en.md) · [设计总纲](docs/design/overview.md) · [v0.1 语言规范草案](docs/design/spec-v0.1.md) · [实现计划](docs/plans/)
 
-> **状态：v0.1 原型。** M0–M2 已完成；M3（AI 协同闭环）进行中：契约覆盖率、失败上下文、契约骨架生成已落地，Spec-to-Test 尚未实现。
+> **状态：v0.1 原型。** M0–M4 全部完成（见 [状态与路线图](#状态与路线图)）。使用说明见 [使用手册](docs/guide.md)。
 
 ## 为什么是 Heng
 
@@ -27,8 +27,11 @@ AI 写代码的瓶颈，已经从「能不能写出来」变成「写出来的�
 
 - **语言前端与 HIR**：`type` 精炼类型、`schema` 实体、`enum`、`state` 状态机与合法跃迁，以及 `rule`（`intent` / `idempotency` / `context` / `contract` / `effects` / `impl`）和 `transaction` 事务块。
 - **静态检查**：规范草案中的 15 个诊断码（`E101`、`W102`、`W103`、`W104`、`E201`、`E202`、`E301`、`E401`–`E405`、`E501`–`E503`），覆盖非法跃迁、未声明副作用、事务内提前返回、契约不可验证 / 欠覆盖、`requires` 矛盾或冗余等。
-- **运行时与代码生成**：Rust 后端、内存与 SQLite 两种存储后端、乐观锁（`expected_version`）、事务与 `on_abort` 回滚、Outbox 事件入队、契约断言上下文。
-- **工具链命令**：`hengc check`、`hengc contract`、`hengc coverage`、`hengc build`、`hengc new rule`；诊断与报告支持稳定、可解析的 JSON 输出。
+- **运行时与代码生成**：Rust 后端、内存 / SQLite / PostgreSQL 三种存储后端、乐观锁（`expected_version`）、事务与 `on_abort` 回滚、Outbox 事件入队、契约断言上下文（panic 消息带 rule / 阶段 / 快照）。
+- **AI 协同闭环**：`hengc new rule` 契约骨架、`hengc coverage` 契约覆盖率（基于真实测试产物的 `// hengc-contract:` 标记）、`hengc spec test` 从契约生成边界测试、`--fill` 按缺口补测、`--features proptest` 属性测试。
+- **双视图与变更影响**：`hengc view`（`arch` 给人 / `impl` 给 AI，含 Mermaid 状态机与数据流）、`hengc impact`（改了某实体/状态/类型影响哪些 rule）。
+- **增量校验**：`hengc check` 带二进制缓存（`~/.cache/hengc`），`--stats` / `--no-cache`；增量与全量结果逐条一致。
+- **LSP**：`hengc lsp`（诊断、补全、跳转、悬停、文档符号、项目索引跨文件诊断）。
 
 尚未落地的能力见 [状态与路线图](#状态与路线图)。
 
@@ -100,9 +103,13 @@ hengc lsp                                                    # 语言服务器�
 |---|---|
 | `hengc check [--format text\|json] <文件>...` | 只跑前端的静态检查，不调用 cargo、不连数据库；有 error 时退出码为 1 |
 | `hengc contract [--format text\|json] <文件>...` | 用类型区间静态判定 `requires` 是恒成立、永不可满足还是需运行时断言；存在不可满足前提时退出码为 1 |
-| `hengc coverage [--format text\|json] <文件>...` | 输出每条 rule 的契约覆盖率与未覆盖缺口 |
+| `hengc coverage [--format text\|json] [--tests <文件或目录>] <文件>...` | 输出每条 rule 的契约覆盖率与未覆盖缺口；给 `--tests` 才按真实测试产物算覆盖率 |
 | `hengc build [--out <目录>] [--db memory\|sqlite\|postgres] <文件>...` | 生成 Rust 项目并执行 `cargo build`，默认输出到 `heng-out/`；默认零依赖，`--db` 才引入驱动 |
+| `hengc spec test [--out <目录>] [--features proptest] [--fill <文件或目录>] <文件>...` | 从契约生成测试并跑 `cargo test`；`--fill` 只补未覆盖的契约缺口 |
 | `hengc new rule --name <名字> [--in <目录>]` | 扫描目录中的 `.heng`，生成通过自身检查器（零诊断）的 rule 契约骨架；目标文件已存在时报错且不覆盖 |
+| `hengc view [--mode arch\|impl] [--rule <名字>] [--tests <路径>] <文件>...` | 双视图（Markdown + Mermaid）：架构/契约视图给人，实现/证据视图给 AI |
+| `hengc impact [--format text\|json] <实体\|状态\|类型> <文件>...` | 变更影响分析：哪些 rule 依赖该名字 |
+| `hengc lsp` | 语言服务器（stdio，LSP 3.17 子集） |
 
 ## 语言一瞥
 
@@ -169,6 +176,7 @@ rule ReserveStock(
 ├── crates/hengc/           # hengc：前端、静态检查、HIR、代码生成、运行时
 │   ├── src/
 │   └── tests/
+├── demo/                   # 一键 demo（run.sh + ledger.heng + counter.heng）
 ├── examples/               # .heng 示例（含错误样例）
 ├── docs/
 │   ├── design/             # 设计总纲、v0.1 规范草案、命名与方向
@@ -186,10 +194,10 @@ rule ReserveStock(
 | M0 地基 | cargo workspace、前端骨架、`hengc check`、初始诊断码 | 已完成 |
 | M1 静态护栏 | 精炼类型、状态机、effects 白名单、契约可验证性、完整诊断码表 | 已完成 |
 | M2 可执行 | HIR、Rust 后端 codegen、事务 / 乐观锁 / Outbox、内存与 SQLite 后端、原生二进制 | 已完成 |
-| M3 AI 闭环 | JSON 诊断、契约覆盖率、失败上下文、契约骨架生成、Spec-to-Test | 进行中：前四项已完成，Spec-to-Test 待实现 |
-| M4 体验 | 增量校验（目标 < 300ms）、双视图、LSP 骨架 | 规划中 |
+| M3 AI 闭环 | JSON 诊断、契约覆盖率、失败上下文、契约骨架生成、Spec-to-Test、按缺口补测 | 已完成 |
+| M4 体验 | 增量校验（二进制缓存）、双视图、变更影响、LSP（含项目索引） | 已完成 |
 
-设计上尚未在当前原型落地的能力包括：Spec-to-Test（`hengc spec test`）、双视图（`hengc view`）、LSP、增量校验、`function` / 模块导入等；以 [设计总纲](docs/design/overview.md) 与 [v0.1 规范草案](docs/design/spec-v0.1.md) 为准。
+设计上尚未在当前原型落地的能力：`function` 声明、模块 `import`、循环 / 闭包表达式、用户自定义泛型与 trait 等；以 [设计总纲](docs/design/overview.md) 与 [v0.1 规范草案](docs/design/spec-v0.1.md) 为准。
 
 ## 开发
 
@@ -203,6 +211,7 @@ CI 会执行上述三项。集成测试会实际生成并编译 Rust 项目（�
 
 ## 文档
 
+- [使用手册](docs/guide.md)：安装、第一个程序、语言速查、命令参考、存储后端、AI 协同工作流、常见问题。
 - [设计总纲](docs/design/overview.md)：做什么、不做什么，以及关键设计决策与取舍。
 - [v0.1 语言规范草案](docs/design/spec-v0.1.md)：语法示例、语义约定与诊断码表。
 - [命名与整体定位](docs/design/positioning.md)。

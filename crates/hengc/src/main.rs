@@ -692,7 +692,7 @@ fn run_spec_test(
             manifest
         } else {
             format!(
-                "{}\n[features]\nproptest = [\"dep:proptest\"]\n\n[dev-dependencies]\nproptest = \"1\"\n",
+                "{}\n[features]\nproptest = []\n\n[dev-dependencies]\nproptest = \"1\"\n",
                 manifest
             )
         };
@@ -701,7 +701,19 @@ fn run_spec_test(
 
     // 运行测试。
     let manifest = dir.join("Cargo.toml");
-    if !run_cargo(&["test", "--manifest-path", manifest.to_str().unwrap_or("")]) {
+    let manifest_str = manifest.to_str().unwrap_or("").to_string();
+    let ok = if with_props {
+        run_cargo(&[
+            "test",
+            "--features",
+            "proptest",
+            "--manifest-path",
+            &manifest_str,
+        ])
+    } else {
+        run_cargo(&["test", "--manifest-path", &manifest_str])
+    };
+    if !ok {
         eprintln!("hengc: 生成的契约测试未通过");
         return Ok(ExitCode::from(1));
     }
