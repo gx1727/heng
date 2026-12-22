@@ -207,15 +207,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
             let mut server = Server::new();
-            loop {
-                let msg = match read_message(&mut input) {
-                    Some(m) => m,
-                    None => break,
-                };
+            use std::io::Write;
+            while let Some(msg) = read_message(&mut input) {
                 if !server.handle(&msg, &mut out) {
                     break;
                 }
-                use std::io::Write;
                 let _ = out.flush();
             }
             Ok(ExitCode::from(0))
