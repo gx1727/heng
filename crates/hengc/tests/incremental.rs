@@ -153,11 +153,11 @@ fn cache_survives_across_processes() {
     let f = write_file(&dir, "a.heng", "rule A() { impl @ai {} }\n");
     let cache_dir = dir.join("cache");
     let mut cache = hengc::cache::CacheFile::default();
-    check_files(&[f.clone()], Some(&mut cache));
+    check_files(std::slice::from_ref(&f), Some(&mut cache));
     hengc::cache::save(&cache_dir, &cache).unwrap();
     // 重新加载缓存（模拟新进程）
     let mut loaded = hengc::cache::load(&cache_dir);
-    let (_, stats) = check_files_with_stats(&[f.clone()], Some(&mut loaded));
+    let (_, stats) = check_files_with_stats(std::slice::from_ref(&f), Some(&mut loaded));
     assert_eq!(stats.hit, 1, "跨进程应命中缓存");
     assert_eq!(stats.computed, 0);
 }
