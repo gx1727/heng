@@ -7,6 +7,7 @@ pub mod codegen;
 pub mod coverage;
 pub mod diagnostic;
 pub mod expr;
+pub mod facts;
 pub mod hir;
 pub mod lexer;
 pub mod parser;

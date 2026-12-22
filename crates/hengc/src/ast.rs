@@ -1,4 +1,8 @@
-//! Heng 抽象语法树。v0.1 的契约表达式以文本形式保存在 `ContractDecl` 中。
+//! Heng 抽象语法树。
+//!
+//! v0.1 的契约表达式以文本形式保存在 `ContractDecl` 中。
+
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default)]
 pub struct ProgramAst {
@@ -93,6 +97,7 @@ pub struct Param {
     pub name: String,
     pub ty: String,
     pub default: Option<i64>,
+    pub line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -135,7 +140,7 @@ pub struct RequireDecl {
 }
 
 /// 简单比较式。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comparison {
     pub lhs: Operand,
     pub op: CmpOp,
@@ -143,7 +148,7 @@ pub struct Comparison {
 }
 
 /// 比较操作数。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operand {
     /// 变量名或字段路径（如 `qty`、`sku_before.available_qty`）。
     Ident(String),
@@ -154,7 +159,7 @@ pub enum Operand {
 }
 
 /// 比较运算符。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CmpOp {
     Ge,
     Le,

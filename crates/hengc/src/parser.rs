@@ -585,6 +585,7 @@ impl Parser {
                     self.bump();
                 }
                 _ => {
+                    let param_line = self.peek().line;
                     let (pname, _) = match self.expect_ident() {
                         Some(v) => v,
                         None => {
@@ -609,6 +610,7 @@ impl Parser {
                         name: pname,
                         ty,
                         default,
+                        line: param_line,
                     });
                 }
             }

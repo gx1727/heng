@@ -16,7 +16,10 @@ use crate::parser::Parser;
 /// 对已解析的程序执行全部静态检查，返回按 `(line, code)` 排序的诊断。
 pub fn check_ast(ast: &ProgramAst) -> Vec<Diagnostic> {
     let mut diags: Vec<Diagnostic> = Vec::new();
-    crate::types::check_types(ast, &mut diags);
+    // 跨文件检查走程序事实（增量检查时不需要 AST）。
+    let facts = crate::facts::facts_of(ast);
+    crate::types::check_types(&facts, &mut diags);
+    state::check_state_cross(&facts, &mut diags);
     state::check_state(ast, &mut diags);
     effects::check_effects(ast, &mut diags);
     transaction::check_transactions(ast, &mut diags);

@@ -1,108 +1,44 @@
-//! 类型检查：E501 类型不匹配、E502 精炼约束违反、E503 未声明名称。
+//! 类型检查（跨文件）：只看程序事实，不看 AST。
 //!
-//! v0.1 的类型系统是「规则性优先」的小型系统：
-//! - 基础类型 + 精炼类型（`Int(min:, max:)`、`Decimal(cur:, scale:)`）；
-//! - 领域 ID（`Id<Entity>`）与别名（`type A = B`）；
-//! - 无用户自定义泛型、无隐式转换、无 null。
+//! 增量检查要求跨文件检查能脱离 AST 运行——缓存里存的是事实表。
 
 use std::collections::HashMap;
 
-use crate::ast::{ProgramAst, TypeKind};
 use crate::diagnostic::{codes, Diagnostic};
+use crate::facts::{interval_of, known_type, ProgramFacts, TypeFactKind};
 
-/// 内置类型名。
-pub const BUILTIN_TYPES: &[&str] = &[
-    "Int",
-    "UInt",
-    "Bool",
-    "String",
-    "Bytes",
-    "Decimal",
-    "Timestamp",
-    "Duration",
-    "Option",
-    "Result",
-    "List",
-    "Map",
-    "Id",
-];
-
-/// 类型表：由 `type` 声明、`schema` 实体与 `state` 声明构成。
+/// 类型表（由事实构造）。
 pub struct TypeTable {
-    pub types: HashMap<String, TypeKind>,
-    pub schemas: HashMap<String, crate::ast::SchemaDecl>,
-    /// `state` 声明的名字（状态是合法的字段类型）。
-    pub states: Vec<String>,
+    pub types: HashMap<String, TypeFactKind>,
+    pub schemas: Vec<String>,
 }
 
-pub fn build_type_table(ast: &ProgramAst) -> TypeTable {
+/// 由事实构造类型表。
+pub fn build_type_table(facts: &ProgramFacts) -> TypeTable {
     let mut types = HashMap::new();
-    for t in &ast.types {
+    for t in &facts.types {
         types.insert(t.name.clone(), t.kind.clone());
     }
-    let mut schemas = HashMap::new();
-    for s in &ast.schemas {
-        schemas.insert(s.entity.clone(), s.clone());
-    }
-    let states = ast.states.iter().map(|s| s.name.clone()).collect();
-    TypeTable {
-        types,
-        schemas,
-        states,
-    }
-}
-
-impl TypeTable {
-    /// 类型名是否已知（内置类型、已声明类型或 schema 实体）。
-    pub fn knows(&self, name: &str) -> bool {
-        BUILTIN_TYPES.contains(&name)
-            || self.types.contains_key(name)
-            || self.schemas.contains_key(name)
-            || self.states.iter().any(|s| s == name)
-    }
-
-    /// 解析类型名中的泛型实参（`Option<Sku>` → `["Sku"]`）。
-    pub fn generic_args(name: &str) -> Vec<String> {
-        match (name.find('<'), name.rfind('>')) {
-            (Some(open), Some(close)) if close > open => name[open + 1..close]
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// 解析别名的最终目标（跟随 `type A = B` 链）。
-    pub fn resolve_alias<'a>(&'a self, name: &'a str) -> &'a str {
-        let mut current = name;
-        // 别名链不会很长；用步数上限避免自引用导致的死循环。
-        for _ in 0..16 {
-            match self.types.get(current) {
-                Some(TypeKind::Alias { target }) => current = target,
-                _ => return current,
-            }
-        }
-        current
-    }
+    let schemas = facts.schemas.iter().map(|s| s.entity.clone()).collect();
+    TypeTable { types, schemas }
 }
 
 /// 检查类型声明、schema 字段与 rule 参数的类型引用。
-pub fn check_types(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
-    let table = build_type_table(ast);
+pub fn check_types(facts: &ProgramFacts, diags: &mut Vec<Diagnostic>) {
+    let table = build_type_table(facts);
 
     // ---- schema 字段类型 ----
-    for schema in &ast.schemas {
-        for field in &schema.fields {
-            check_type_name(&table, &field.ty, &schema.entity, field.line, diags);
+    for schema in &facts.schemas {
+        for f in &schema.fields {
+            check_type_name(facts, &table, &f.ty, &schema.entity, f.line, diags);
         }
     }
 
     // ---- 类型声明自身的合法性 ----
-    for decl in &ast.types {
+    for decl in &facts.types {
         match &decl.kind {
-            TypeKind::Alias { target } => {
-                if !table.knows(target) {
+            TypeFactKind::Alias { target } => {
+                if !known_type(facts, target) {
                     diags.push(Diagnostic::error(
                         codes::E501_TYPE_MISMATCH,
                         &decl.name,
@@ -111,8 +47,8 @@ pub fn check_types(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
                     ));
                 }
             }
-            TypeKind::Id { entity } => {
-                if !table.schemas.contains_key(entity) {
+            TypeFactKind::Id { entity } => {
+                if !table.schemas.iter().any(|s| s == entity) {
                     diags.push(Diagnostic::error(
                         codes::E503_UNDECLARED_NAME,
                         &decl.name,
@@ -121,43 +57,42 @@ pub fn check_types(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
                     ));
                 }
             }
-            TypeKind::Int { .. } | TypeKind::Decimal { .. } => {}
+            _ => {}
         }
     }
 
     // ---- rule 参数类型与默认值 ----
-    for rule in &ast.rules {
-        for param in &rule.params {
-            check_type_name(&table, &param.ty, &rule.name, rule.line, diags);
-
+    for rule in &facts.rules {
+        for p in &rule.params {
+            let (pname, pty, default) = (&p.name, &p.ty, &p.default);
+            check_type_name(facts, &table, pty, &rule.name, p.line, diags);
             // 默认值违反精炼约束
-            if let Some(default) = param.default {
-                let resolved = table.resolve_alias(&param.ty);
-                if let Some(TypeKind::Int { min, max }) = table.types.get(resolved) {
-                    if min.map(|m| default < m).unwrap_or(false) {
+            if let Some(d) = default {
+                if let Some((min, max)) = interval_of(facts, pty) {
+                    if min.map(|m| *d < m).unwrap_or(false) {
                         diags.push(Diagnostic::error(
                             codes::E502_REFINEMENT_VIOLATION,
                             &rule.name,
-                            rule.line,
+                            p.line,
                             format!(
                                 "参数 '{}' 的默认值 {} 小于类型 '{}' 的下界 {}",
-                                param.name,
-                                default,
-                                param.ty,
+                                pname,
+                                d,
+                                pty,
                                 min.unwrap()
                             ),
                         ));
                     }
-                    if max.map(|m| default > m).unwrap_or(false) {
+                    if max.map(|m| *d > m).unwrap_or(false) {
                         diags.push(Diagnostic::error(
                             codes::E502_REFINEMENT_VIOLATION,
                             &rule.name,
-                            rule.line,
+                            p.line,
                             format!(
                                 "参数 '{}' 的默认值 {} 大于类型 '{}' 的上界 {}",
-                                param.name,
-                                default,
-                                param.ty,
+                                pname,
+                                d,
+                                pty,
                                 max.unwrap()
                             ),
                         ));
@@ -168,8 +103,9 @@ pub fn check_types(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
     }
 }
 
-/// 检查一个类型名（可能带泛型实参）是否可解析。
+/// 检查一个类型名是否可解析。
 fn check_type_name(
+    facts: &ProgramFacts,
     table: &TypeTable,
     ty: &str,
     owner: &str,
@@ -179,95 +115,107 @@ fn check_type_name(
     if ty.is_empty() {
         return;
     }
-    let base = table.resolve_alias(ty);
+    let base = ty.split('<').next().unwrap_or(ty);
     // 泛型实参
-    for arg in TypeTable::generic_args(base) {
-        if !table.knows(&arg) {
-            diags.push(Diagnostic::error(
-                codes::E503_UNDECLARED_NAME,
-                owner,
-                line,
-                format!("泛型实参 '{}' 未声明", arg),
-            ));
+    if let (Some(open), Some(close)) = (ty.find('<'), ty.rfind('>')) {
+        if close > open {
+            for arg in ty[open + 1..close].split(',') {
+                let arg = arg.trim();
+                if !arg.is_empty() && !known_type(facts, arg) {
+                    diags.push(Diagnostic::error(
+                        codes::E503_UNDECLARED_NAME,
+                        owner,
+                        line,
+                        format!("泛型实参 '{}' 未声明", arg),
+                    ));
+                }
+            }
         }
     }
-    // 基础类型名
-    let bare = match base.find('<') {
-        Some(i) => &base[..i],
-        None => base,
-    };
-    if !table.knows(bare) {
+    if !known_type(facts, base) {
         diags.push(Diagnostic::error(
             codes::E503_UNDECLARED_NAME,
             owner,
             line,
-            format!("类型 '{}' 未声明", bare),
+            format!("类型 '{}' 未声明", base),
         ));
     }
+    // 别名指向未知类型
+    if let Some(TypeFactKind::Alias { target }) = table.types.get(base) {
+        if !known_type(facts, target) {
+            diags.push(Diagnostic::error(
+                codes::E501_TYPE_MISMATCH,
+                owner,
+                line,
+                format!("类型别名指向未知类型 '{}'", target),
+            ));
+        }
+    }
+    let _ = interval_of(facts, base);
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::checks::check_source;
-    use crate::diagnostic::codes;
+    use super::*;
+    use crate::facts::facts_of;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn facts(src: &str) -> ProgramFacts {
+        let ast = Parser::new(Lexer::new(src).tokenize()).parse_program();
+        facts_of(&ast)
+    }
+
+    fn check(src: &str) -> Vec<Diagnostic> {
+        let mut d = Vec::new();
+        check_types(&facts(src), &mut d);
+        d
+    }
 
     #[test]
     fn detects_undeclared_param_type_e503() {
-        let src = "rule A(x: MysteryType) { impl @ai {} }";
-        assert!(check_source(src)
-            .iter()
-            .any(|d| d.code == codes::E503_UNDECLARED_NAME));
+        let d = check("rule A(x: MysteryType) { impl @ai {} }");
+        assert!(d.iter().any(|x| x.code == codes::E503_UNDECLARED_NAME));
     }
 
     #[test]
     fn detects_undeclared_schema_field_type_e503() {
-        let src = "schema { Sku { id: NotAType; } }";
-        assert!(check_source(src)
-            .iter()
-            .any(|d| d.code == codes::E503_UNDECLARED_NAME));
+        let d = check("schema { Sku { id: NotAType; } }");
+        assert!(d.iter().any(|x| x.code == codes::E503_UNDECLARED_NAME));
     }
 
     #[test]
     fn detects_refinement_violation_in_default_e502() {
-        let src = "type Quantity = Int(min: 1); rule A(qty: Quantity = 0) { impl @ai {} }";
-        assert!(check_source(src)
-            .iter()
-            .any(|d| d.code == codes::E502_REFINEMENT_VIOLATION));
+        let d = check("type Quantity = Int(min: 1); rule A(qty: Quantity = 0) { impl @ai {} }");
+        assert!(d.iter().any(|x| x.code == codes::E502_REFINEMENT_VIOLATION));
     }
 
     #[test]
     fn detects_refinement_upper_bound_violation_e502() {
-        let src = "type Qty = Int(min: 1, max: 10); rule A(q: Qty = 100) { impl @ai {} }";
-        assert!(check_source(src)
-            .iter()
-            .any(|d| d.code == codes::E502_REFINEMENT_VIOLATION));
+        let d = check("type Qty = Int(min: 1, max: 10); rule A(q: Qty = 100) { impl @ai {} }");
+        assert!(d.iter().any(|x| x.code == codes::E502_REFINEMENT_VIOLATION));
     }
 
     #[test]
     fn known_types_pass() {
-        let src = r#"
-        type Quantity = Int(min: 1);
-        type SkuId = Id<Sku>;
-        schema { Sku { id: SkuId; } }
-        rule A(qty: Quantity, id: SkuId, other: Option<Sku>, r: Result<Int, String>) { impl @ai {} }
-        "#;
-        let diags = check_source(src);
-        assert!(diags.is_empty(), "得到 {:?}", diags);
+        let d = check(
+            "type Quantity = Int(min: 1);
+             type SkuId = Id<Sku>;
+             schema { Sku { id: SkuId; } }
+             rule A(qty: Quantity, id: SkuId, other: Option<Sku>, r: Result<Int, String>) { impl @ai {} }",
+        );
+        assert!(d.is_empty(), "{:?}", d);
     }
 
     #[test]
     fn alias_to_unknown_type_is_e501() {
-        let src = "type A = Missing; rule A(x: A) { impl @ai {} }";
-        assert!(check_source(src)
-            .iter()
-            .any(|d| d.code == codes::E501_TYPE_MISMATCH));
+        let d = check("type A = Missing; rule A(x: A) { impl @ai {} }");
+        assert!(d.iter().any(|x| x.code == codes::E501_TYPE_MISMATCH));
     }
 
     #[test]
     fn id_entity_must_be_declared_in_schema() {
-        let src = "type SkuId = Id<Sku>; rule A(id: SkuId) { impl @ai {} }";
-        assert!(check_source(src)
-            .iter()
-            .any(|d| d.code == codes::E503_UNDECLARED_NAME));
+        let d = check("type SkuId = Id<Sku>; rule A(id: SkuId) { impl @ai {} }");
+        assert!(d.iter().any(|x| x.code == codes::E503_UNDECLARED_NAME));
     }
 }

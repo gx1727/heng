@@ -10,40 +10,45 @@ use crate::diagnostic::{codes, Diagnostic};
 /// - 限定名：限定部分必须是某个已声明的 `state`，且该 state 的 `transitions`
 ///   目标集合包含裸名部分。
 /// - 裸名：任意已声明 state 的 `transitions` 目标集合包含该名字。
-fn is_valid_transition_target(ast: &ProgramAst, target: &str) -> bool {
-    match target.split_once('.') {
-        Some((state_name, bare)) => ast
-            .states
-            .iter()
-            .any(|s| s.name == state_name && s.transitions.iter().any(|t| t.to == bare)),
-        None => ast
-            .states
-            .iter()
-            .any(|s| s.transitions.iter().any(|t| t.to == target)),
+/// 跨文件检查：状态跃迁合法性（只看程序事实）。
+pub fn check_state_cross(facts: &crate::facts::ProgramFacts, diags: &mut Vec<Diagnostic>) {
+    let allowed_targets: Vec<&str> = facts
+        .states
+        .iter()
+        .flat_map(|s| s.transitions.iter().map(|t| t.1.as_str()))
+        .collect();
+    for rule in &facts.rules {
+        for (target, line) in &rule.transitions {
+            let ok = match target.split_once('.') {
+                // 跃迁是 (from, to) 对：限定名指向该状态自己的跃迁目标。
+                Some((state_name, bare)) => facts
+                    .states
+                    .iter()
+                    .any(|s| s.name == state_name && s.transitions.iter().any(|(_, t)| t == bare)),
+                None => facts
+                    .states
+                    .iter()
+                    .any(|s| s.transitions.iter().any(|(_, t)| t == target)),
+            };
+            if !allowed_targets.is_empty() && !ok {
+                diags.push(Diagnostic::error(
+                    codes::E101_INVALID_TRANSITION,
+                    &rule.name,
+                    *line,
+                    format!(
+                        "目标状态 '{}' 不在已声明的合法跃迁集合 {:?} 中",
+                        target, allowed_targets
+                    ),
+                ));
+            }
+        }
     }
 }
 
 /// 检查所有 rule 的状态跃迁调用。
 pub fn check_state(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
-    let allowed_targets: Vec<&str> = ast
-        .states
-        .iter()
-        .flat_map(|s| s.transitions.iter().map(|t| t.to.as_str()))
-        .collect();
-
     for rule in &ast.rules {
         for tr in &extract::collect_transition_calls(&rule.impl_body) {
-            if !allowed_targets.is_empty() && !is_valid_transition_target(ast, &tr.target_state) {
-                diags.push(Diagnostic::error(
-                    codes::E101_INVALID_TRANSITION,
-                    &rule.name,
-                    tr.line,
-                    format!(
-                        "目标状态 '{}' 不在已声明的合法跃迁集合 {:?} 中",
-                        tr.target_state, allowed_targets
-                    ),
-                ));
-            }
             if !tr.has_concurrency_guard {
                 diags.push(Diagnostic::warn(
                     codes::W102_MISSING_CONCURRENCY_GUARD,
