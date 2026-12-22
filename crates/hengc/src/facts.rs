@@ -72,7 +72,10 @@ pub struct FieldFact {
 pub struct RuleFact {
     pub name: String,
     pub params: Vec<ParamFact>,
-    pub requires: Vec<Comparison>,
+    /// 全部前提：(原文, 行号, 可解析的比较式)
+    pub requires: Vec<(String, usize, Option<Comparison>)>,
+    /// context 绑定的名字（只读快照）。
+    pub context: Vec<String>,
     /// (目标状态, 行号)
     pub transitions: Vec<(String, usize)>,
 }
@@ -169,10 +172,11 @@ pub fn facts_of(ast: &ProgramAst) -> ProgramFacts {
                     .map(|c| {
                         c.requires
                             .iter()
-                            .filter_map(|q| q.comparison.clone())
+                            .map(|q| (q.text.clone(), q.line, q.comparison.clone()))
                             .collect()
                     })
                     .unwrap_or_default(),
+                context: r.context_bindings.iter().map(|c| c.name.clone()).collect(),
                 transitions: crate::checks::extract::collect_transition_calls(&r.impl_body)
                     .into_iter()
                     .map(|t| (t.target_state, t.line))
@@ -285,6 +289,7 @@ mod tests {
         assert_eq!(back.types.len(), f.types.len());
         assert_eq!(back.rules.len(), f.rules.len());
         assert_eq!(back.rules[0].requires.len(), 1);
+        assert_eq!(back.rules[0].requires[0].1, 1);
     }
 
     #[test]

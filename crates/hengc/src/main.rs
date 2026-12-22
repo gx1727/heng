@@ -47,6 +47,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut out_dir: Option<String> = None;
     let mut db_mode: Option<String> = None;
     let mut tests_path: Option<String> = None;
+    let mut no_cache = false;
+    let mut show_stats = false;
     let mut view_rule: Option<String> = None;
     let mut view_mode: String = "arch".to_string();
     let mut view_format: String = "text".to_string();
@@ -97,6 +99,14 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 view_mode = v.clone();
                 idx += 1;
             }
+            "--no-cache" => {
+                no_cache = true;
+                idx += 1;
+            }
+            "--stats" => {
+                show_stats = true;
+                idx += 1;
+            }
             "--tests" => {
                 idx += 1;
                 let v = args
@@ -129,7 +139,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     let paths: Vec<String> = args[idx..].to_vec();
 
     match command.as_str() {
-        "check" => run_check(&paths, format),
+        "check" => run_check(&paths, format, no_cache, show_stats),
         "contract" => run_contract(&paths, format),
         "new" => {
             // `hengc new rule --name <R> [--in <目录>]`
@@ -328,14 +338,40 @@ fn load_programs(paths: &[String]) -> Result<Vec<ProgramAst>, String> {
     Ok(out)
 }
 
-fn run_check(paths: &[String], format: Format) -> Result<ExitCode, String> {
-    let programs = load_programs(paths)?;
+fn run_check(
+    paths: &[String],
+    format: Format,
+    no_cache: bool,
+    show_stats: bool,
+) -> Result<ExitCode, String> {
+    let started = std::time::Instant::now();
 
-    let mut diags: Vec<Diagnostic> = Vec::new();
-    for ast in &programs {
-        diags.extend(hengc::checks::check_ast(ast));
+    // 增量：命中缓存的文件不再解析。
+    let files: Vec<PathBuf> = if paths.is_empty() {
+        collect_heng_files(Path::new("."))
+    } else {
+        paths.iter().map(PathBuf::from).collect()
+    };
+    if files.is_empty() {
+        return Err("没有可检查的 .heng 文件".to_string());
     }
-    diags.sort_by(|a, b| a.line.cmp(&b.line).then(a.code.cmp(b.code)));
+    let use_cache = !no_cache;
+    let cache_dir = if use_cache {
+        hengc::cache::cache_dir(&project_root(&files))
+    } else {
+        PathBuf::new()
+    };
+    let mut cache = if use_cache {
+        Some(hengc::cache::load(&cache_dir))
+    } else {
+        None
+    };
+    let (diags, stats) = hengc::checks::check_files_with_stats(&files, cache.as_mut());
+    if use_cache {
+        if let Some(c) = cache.as_ref() {
+            let _ = hengc::cache::save(&cache_dir, c);
+        }
+    }
 
     let errors = diags
         .iter()
@@ -630,6 +666,19 @@ fn run_cargo(args: &[&str]) -> bool {
             false
         }
     }
+}
+
+/// 项目根目录（所有文件的公共父目录）。
+fn project_root(files: &[PathBuf]) -> PathBuf {
+    let mut root: Option<PathBuf> = None;
+    for f in files {
+        let parent = f.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        root = Some(match root {
+            Some(r) if r.components().count() <= parent.components().count() => r,
+            _ => parent,
+        });
+    }
+    root.unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn collect_heng_files(dir: &Path) -> Vec<PathBuf> {

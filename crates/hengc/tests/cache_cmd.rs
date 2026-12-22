@@ -34,3 +34,44 @@ fn corrupted_cache_is_ignored() {
     let c = load(&dir);
     assert!(c.files.is_empty());
 }
+
+use hengc::checks::check_files;
+use std::path::PathBuf;
+
+fn write_file(dir: &std::path::Path, name: &str, content: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, content).unwrap();
+    p
+}
+
+fn diag_key(d: &hengc::diagnostic::Diagnostic) -> String {
+    format!("{}|{}|{}|{}", d.code, d.line, d.rule, d.message)
+}
+
+#[test]
+fn incremental_result_matches_full_check() {
+    let dir = std::env::temp_dir().join("hengc-incr-equal");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = write_file(
+        &dir,
+        "a.heng",
+        "type Q = Int(min: 1);\nrule A(q: Q) { contract { requires(q >= 1); } impl @ai {} }\n",
+    );
+    let b = write_file(
+        &dir,
+        "b.heng",
+        "rule B() { impl @ai { transition(cur, S.X, expected_version: v); } }\n",
+    );
+
+    let full = check_files(&[a.clone(), b.clone()], None);
+    let mut cache = hengc::cache::CacheFile::default();
+    let _ = check_files(&[a.clone(), b.clone()], Some(&mut cache));
+    let inc = check_files(&[a.clone(), b.clone()], Some(&mut cache));
+
+    let mut f: Vec<String> = full.iter().map(diag_key).collect();
+    let mut i: Vec<String> = inc.iter().map(diag_key).collect();
+    f.sort();
+    i.sort();
+    assert_eq!(f, i);
+}

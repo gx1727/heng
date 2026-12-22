@@ -4,7 +4,7 @@ pub mod contract;
 pub mod effects;
 pub mod extract;
 pub mod idempotency;
-pub mod requires;
+pub mod requires_class;
 pub mod state;
 pub mod transaction;
 
@@ -25,9 +25,110 @@ pub fn check_ast(ast: &ProgramAst) -> Vec<Diagnostic> {
     transaction::check_transactions(ast, &mut diags);
     contract::check_contract(ast, &mut diags);
     idempotency::check_idempotency(ast, &mut diags);
-    requires::check_requires(ast, &mut diags);
+    requires_class::check_requires(&facts, &mut diags);
     diags.sort_by(|a, b| a.line.cmp(&b.line).then(a.code.cmp(b.code)));
     diags
+}
+
+/// 增量检查：命中缓存的文件不再解析。
+///
+/// 不变式：增量结果与全量结果逐条相同。
+pub fn check_files(
+    files: &[std::path::PathBuf],
+    mut cache: Option<&mut crate::cache::CacheFile>,
+) -> Vec<Diagnostic> {
+    check_files_with_stats(files, cache).0
+}
+
+/// 增量检查 + 统计信息。
+pub fn check_files_with_stats(
+    files: &[std::path::PathBuf],
+    mut cache: Option<&mut crate::cache::CacheFile>,
+) -> (Vec<Diagnostic>, CheckStats) {
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    let mut facts: Vec<crate::facts::ProgramFacts> = Vec::new();
+    let mut stats = CheckStats::default();
+
+    for f in files {
+        let key = f.to_string_lossy().to_string();
+        let content = match std::fs::read_to_string(f) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let hash = crate::cache::hash_content(&content);
+
+        // 命中：复用缓存的诊断与事实，不解析文件。
+        let hit = cache
+            .as_ref()
+            .and_then(|c| c.files.get(&key))
+            .filter(|cf| cf.hash == hash);
+        if let Some(cf) = hit {
+            stats.hit += 1;
+            diags.extend(
+                cf.diagnostics
+                    .iter()
+                    .map(crate::cache::DiagnosticExt::to_diagnostic),
+            );
+            facts.push(cf.facts.clone());
+            continue;
+        }
+
+        // 未命中：解析 + 文件内检查。
+        stats.computed += 1;
+        let tokens = Lexer::new(&content).tokenize();
+        let ast = Parser::new(tokens).parse_program();
+        let mut local: Vec<Diagnostic> = Vec::new();
+        state::check_state(&ast, &mut local);
+        effects::check_effects(&ast, &mut local);
+        transaction::check_transactions(&ast, &mut local);
+        contract::check_contract(&ast, &mut local);
+        idempotency::check_idempotency(&ast, &mut local);
+        let f = crate::facts::facts_of(&ast);
+        diags.extend(local.iter().cloned());
+        facts.push(f.clone());
+        if let Some(c) = cache.as_mut() {
+            c.files.insert(
+                key.clone(),
+                crate::cache::CachedFile {
+                    hash,
+                    diagnostics: local
+                        .iter()
+                        .map(crate::cache::CachedDiagnostic::from)
+                        .collect(),
+                    facts: f,
+                },
+            );
+        }
+    }
+
+    // 跨文件检查：只需要事实表。
+    let merged = crate::facts::merge(facts);
+    crate::types::check_types(&merged, &mut diags);
+    state::check_state_cross(&merged, &mut diags);
+    requires_class::check_requires(&merged, &mut diags);
+
+    sort_diagnostics(&mut diags);
+    (diags, stats)
+}
+
+/// 增量检查的统计信息。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckStats {
+    /// 命中缓存的文件数。
+    pub hit: usize,
+    /// 重新解析的文件数。
+    pub computed: usize,
+}
+
+/// 诊断排序：确定性输出。
+pub fn sort_diagnostics(diags: &mut [Diagnostic]) {
+    diags.sort_by(|a, b| {
+        a.line
+            .cmp(&b.line)
+            .then(a.code.cmp(b.code))
+            .then(a.rule.cmp(&b.rule))
+            .then(a.message.cmp(&b.message))
+    });
 }
 
 #[cfg(test)]

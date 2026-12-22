@@ -82,6 +82,17 @@ impl From<&Diagnostic> for CachedDiagnostic {
     }
 }
 
+/// 便于把缓存条目还原成诊断。
+pub trait DiagnosticExt {
+    fn to_diagnostic(&self) -> Diagnostic;
+}
+
+impl DiagnosticExt for CachedDiagnostic {
+    fn to_diagnostic(&self) -> Diagnostic {
+        Diagnostic::from(self)
+    }
+}
+
 impl From<&CachedDiagnostic> for Diagnostic {
     fn from(d: &CachedDiagnostic) -> Self {
         Diagnostic {
