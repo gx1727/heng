@@ -416,6 +416,15 @@ fn run_check(
         }
     }
 
+    if show_stats {
+        eprintln!(
+            "[hengc] 检查 {} 个文件（缓存命中 {}，重算 {}），耗时 {:?}",
+            files.len(),
+            stats.hit,
+            stats.computed,
+            started.elapsed()
+        );
+    }
     if errors > 0 {
         Ok(ExitCode::from(1))
     } else {
