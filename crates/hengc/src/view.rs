@@ -192,6 +192,149 @@ fn mermaid_id(name: &str) -> String {
     }
 }
 
+/// 一条 rule 的实现/证据视图。
+#[derive(Debug, Clone)]
+pub struct ImplView {
+    pub rule: String,
+    pub intent: Option<String>,
+    pub params: Vec<(String, String)>,
+    /// 实现里每条语句的摘要（不给完整代码，避免与实现本身重复）。
+    pub body_summary: Vec<String>,
+    pub db_calls: Vec<String>,
+    pub transitions: Vec<String>,
+    pub requires_covered: usize,
+    pub requires_total: usize,
+    pub transitions_covered: usize,
+    pub transitions_total: usize,
+    pub uncovered: Vec<String>,
+    pub risks: Vec<String>,
+}
+
+/// 生成一条 rule 的实现/证据视图。
+///
+/// 证据来自：coverage 的写覆盖判定 + 测试产物的契约标记。
+pub fn impl_view(
+    hir: &HirProgram,
+    rule_name: &str,
+    covered: &std::collections::HashSet<String>,
+) -> Option<ImplView> {
+    let r = hir.rules.iter().find(|r| r.name == rule_name)?;
+    let cov = crate::coverage::compute_coverage(hir, covered)
+        .into_iter()
+        .find(|c| c.rule == rule_name);
+
+    let mut requires_covered = 0;
+    let mut uncovered: Vec<String> = Vec::new();
+    for req in &r.contract.requires {
+        if covered.contains(&format!("requires {}", req.text)) {
+            requires_covered += 1;
+        } else {
+            uncovered.push(format!("requires({}) 未被测试覆盖", req.text));
+        }
+    }
+    let transitions = crate::checks::extract::collect_transition_calls(&r.body);
+    let mut transitions_covered = 0;
+    for t in &transitions {
+        if covered.contains(&format!("transition {}", t.target_state)) {
+            transitions_covered += 1;
+        } else {
+            uncovered.push(format!("状态跃迁 {} 未被测试覆盖", t.target_state));
+        }
+    }
+
+    let db_calls: Vec<String> = crate::checks::extract::collect_db_calls(&r.body)
+        .iter()
+        .map(|w| format!("db.{}.{}()", w.entity, w.method))
+        .collect();
+
+    let risks = cov.map(|c| c.gaps).unwrap_or_default();
+
+    Some(ImplView {
+        rule: r.name.clone(),
+        intent: r.intent.clone(),
+        params: r
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.ty.clone()))
+            .collect(),
+        body_summary: summarize_body(r),
+        db_calls,
+        transitions: transitions.iter().map(|t| t.target_state.clone()).collect(),
+        requires_covered,
+        requires_total: r.contract.requires.len(),
+        transitions_covered,
+        transitions_total: transitions.len(),
+        uncovered,
+        risks,
+    })
+}
+
+/// 实现的语句摘要。
+fn summarize_body(r: &HirRule) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in &r.body {
+        let line = match s {
+            crate::expr::Stmt::Let { name, ty, .. } => match ty {
+                Some(t) => format!("let {}: {}", name, t),
+                None => format!("let {}", name),
+            },
+            crate::expr::Stmt::Expr { .. } => "表达式语句".to_string(),
+            crate::expr::Stmt::Return { .. } => "return".to_string(),
+            crate::expr::Stmt::Raise { .. } => "raise".to_string(),
+            crate::expr::Stmt::Transaction { body, .. } => {
+                format!("transaction（{} 条语句）", body.len())
+            }
+        };
+        out.push(line);
+    }
+    out
+}
+
+/// 输出实现/证据视图（Markdown）。
+pub fn impl_markdown(views: &[ImplView]) -> String {
+    let mut out = String::new();
+    out.push_str("# 实现与证据视图\n\n");
+    for v in views {
+        out.push_str(&format!("## rule {}\n\n", v.rule));
+        if let Some(i) = &v.intent {
+            out.push_str(&format!("- **意图**：{}\n", i));
+        }
+        let ps: Vec<String> = v
+            .params
+            .iter()
+            .map(|(n, t)| format!("{}: {}", n, t))
+            .collect();
+        out.push_str(&format!("- **参数**：{}\n", ps.join(", ")));
+        out.push_str("\n### 实现要点\n\n");
+        for b in &v.body_summary {
+            out.push_str(&format!("- {}\n", b));
+        }
+        out.push_str("\n### 触达的数据\n\n");
+        for c in &v.db_calls {
+            out.push_str(&format!("- `{}`\n", c));
+        }
+        if !v.transitions.is_empty() {
+            out.push_str("\n### 状态跃迁\n\n");
+            for t in &v.transitions {
+                out.push_str(&format!("- `{}`\n", t));
+            }
+        }
+        out.push_str("\n### 证据\n\n");
+        out.push_str(&format!(
+            "- requires 覆盖：{}/{}\n- 跃迁覆盖：{}/{}\n",
+            v.requires_covered, v.requires_total, v.transitions_covered, v.transitions_total
+        ));
+        for u in &v.uncovered {
+            out.push_str(&format!("- ⚠ {}\n", u));
+        }
+        for r in &v.risks {
+            out.push_str(&format!("- ⚠ {}\n", r));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +394,33 @@ rule R(sku_id: SkuId, qty: Qty): Result<Int, String> {
         let md = arch_markdown(&[v]);
         // 架构视图不给实现代码
         assert!(!md.contains("set_qty(id: sku_id"), "{}", md);
+    }
+
+    #[test]
+    fn impl_view_reports_evidence() {
+        let h = hir(SRC);
+        let mut covered = std::collections::HashSet::new();
+        covered.insert("requires qty >= 1".to_string());
+        let v = impl_view(&h, "R", &covered).expect("应生成视图");
+        assert_eq!(v.requires_total, 1);
+        assert_eq!(v.requires_covered, 1);
+        assert!(v.db_calls.iter().any(|c| c.contains("db.Sku")));
+    }
+
+    #[test]
+    fn impl_view_marks_uncovered_contracts() {
+        let h = hir(SRC);
+        let v = impl_view(&h, "R", &std::collections::HashSet::new()).unwrap();
+        assert_eq!(v.requires_covered, 0);
+        assert!(!v.uncovered.is_empty());
+    }
+
+    #[test]
+    fn impl_markdown_is_deterministic() {
+        let h = hir(SRC);
+        let a = impl_markdown(&[impl_view(&h, "R", &std::collections::HashSet::new()).unwrap()]);
+        let b = impl_markdown(&[impl_view(&h, "R", &std::collections::HashSet::new()).unwrap()]);
+        assert_eq!(a, b);
     }
 
     #[test]
