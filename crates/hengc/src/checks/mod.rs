@@ -120,6 +120,62 @@ pub struct CheckStats {
     pub computed: usize,
 }
 
+/// 用内存中的文本做全量检查（含跨文件检查），诊断带所属文件路径。
+///
+/// LSP 用它做项目级检查——服务器不一定把文档写到磁盘。
+pub fn check_texts(
+    files: &[(std::path::PathBuf, String)],
+) -> Vec<(std::path::PathBuf, Diagnostic)> {
+    let mut out: Vec<(std::path::PathBuf, Diagnostic)> = Vec::new();
+    let mut facts: Vec<crate::facts::ProgramFacts> = Vec::new();
+    // 名字 → 文件：用于把跨文件诊断归属到正确的文件。
+    let mut owner: std::collections::HashMap<String, std::path::PathBuf> =
+        std::collections::HashMap::new();
+
+    for (path, text) in files {
+        let tokens = Lexer::new(text).tokenize();
+        let ast = Parser::new(tokens).parse_program();
+        let mut local: Vec<Diagnostic> = Vec::new();
+        state::check_state(&ast, &mut local);
+        effects::check_effects(&ast, &mut local);
+        transaction::check_transactions(&ast, &mut local);
+        contract::check_contract(&ast, &mut local);
+        idempotency::check_idempotency(&ast, &mut local);
+        for d in local {
+            out.push((path.clone(), d));
+        }
+        for t in &ast.types {
+            owner.insert(t.name.clone(), path.clone());
+        }
+        for st in &ast.states {
+            owner.insert(st.name.clone(), path.clone());
+        }
+        for sc in &ast.schemas {
+            owner.insert(sc.entity.clone(), path.clone());
+        }
+        for r in &ast.rules {
+            owner.insert(r.name.clone(), path.clone());
+        }
+        facts.push(crate::facts::facts_of(&ast));
+    }
+
+    // 跨文件检查：诊断按 rule 名归属到文件。
+    let merged = crate::facts::merge(facts);
+    let mut cross: Vec<Diagnostic> = Vec::new();
+    crate::types::check_types(&merged, &mut cross);
+    state::check_state_cross(&merged, &mut cross);
+    requires_class::check_requires(&merged, &mut cross);
+    let fallback = files.first().map(|(p, _)| p.clone()).unwrap_or_default();
+    for d in cross {
+        let path = owner
+            .get(&d.rule)
+            .cloned()
+            .unwrap_or_else(|| fallback.clone());
+        out.push((path, d));
+    }
+    out
+}
+
 /// 诊断排序：确定性输出。
 pub fn sort_diagnostics(diags: &mut [Diagnostic]) {
     diags.sort_by(|a, b| {

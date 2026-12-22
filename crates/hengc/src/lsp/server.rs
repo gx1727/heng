@@ -15,6 +15,8 @@ pub struct Server {
     /// 打开的文档：URI → 文本。
     docs: HashMap<String, String>,
     root: Option<PathBuf>,
+    /// 项目索引：磁盘上扫描到的 .heng 文件（路径 → 文本）。
+    project: HashMap<PathBuf, String>,
 }
 
 impl Default for Server {
@@ -28,6 +30,7 @@ impl Server {
         Server {
             docs: HashMap::new(),
             root: None,
+            project: HashMap::new(),
         }
     }
 
@@ -36,7 +39,9 @@ impl Server {
         match msg.method.as_str() {
             "initialize" => {
                 if let Some(root) = msg.params.get("rootUri").and_then(|v| v.as_str()) {
-                    self.root = Some(uri_to_path(root));
+                    let dir = uri_to_path(root);
+                    self.scan_project(&dir);
+                    self.root = Some(dir);
                 }
                 let result = serde_json::json!({
                     "capabilities": {
@@ -63,14 +68,8 @@ impl Server {
             "exit" => false,
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave" => {
                 self.sync_document(&msg.method, &msg.params);
-                if let Some(uri) = msg
-                    .params
-                    .get("textDocument")
-                    .and_then(|t| t.get("uri"))
-                    .and_then(|u| u.as_str())
-                {
-                    self.publish(uri, out);
-                }
+                // 跨文件改动可能影响别的文档，因此推送所有已打开文档。
+                self.publish_all(out);
                 true
             }
             "textDocument/completion" => {
@@ -147,7 +146,14 @@ impl Server {
             Some(t) => t,
             None => return,
         };
-        let diags = crate::checks::check_source(text);
+        // 项目级检查（含跨文件）；把诊断归属到对应文件。
+        let path = uri_to_path(uri);
+        let all = self.recheck();
+        let diags: Vec<Diagnostic> = all
+            .into_iter()
+            .filter(|(p, _)| *p == path)
+            .map(|(_, d)| d)
+            .collect();
         let items: Vec<serde_json::Value> =
             diags.iter().map(|d| diagnostic_to_lsp(d, text)).collect();
         let params = serde_json::json!({
@@ -158,6 +164,62 @@ impl Server {
             out,
             &notification("textDocument/publishDiagnostics", params),
         );
+    }
+
+    /// 扫描项目目录下的 `.heng` 文件。
+    fn scan_project(&mut self, dir: &std::path::Path) {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let entries = match std::fs::read_dir(&d) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    // 跳过构建产物目录。
+                    if p.file_name()
+                        .map(|n| n == "target" || n == ".git")
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    stack.push(p);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("heng") {
+                    if let Ok(text) = std::fs::read_to_string(&p) {
+                        self.project.insert(p, text);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 项目级检查：项目索引 + 打开文档（打开文档的文本优先）。
+    pub fn recheck(&self) -> Vec<(PathBuf, Diagnostic)> {
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        let mut seen: Vec<PathBuf> = Vec::new();
+        // 打开文档优先。
+        for (uri, text) in &self.docs {
+            let p = uri_to_path(uri);
+            files.push((p.clone(), text.clone()));
+            seen.push(p);
+        }
+        for (p, text) in &self.project {
+            if !seen.contains(p) {
+                files.push((p.clone(), text.clone()));
+            }
+        }
+        if files.is_empty() {
+            return Vec::new();
+        }
+        crate::checks::check_texts(&files)
+    }
+
+    /// 推送所有已打开文档的诊断（跨文件改动可能影响别的文档）。
+    pub fn publish_all(&self, out: &mut impl Write) {
+        for uri in self.docs.keys() {
+            self.publish(uri, out);
+        }
     }
 
     /// 补全：关键字 + 项目符号（类型/状态/枚举/schema/rule）。
