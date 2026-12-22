@@ -482,8 +482,17 @@ fn snapshot_names(r: &HirRule) -> Vec<String> {
 }
 
 /// 断言失败时的上下文串：规则名 + 阶段 + 快照。
-fn ctx_context(r: &HirRule, phase: &str, snapshots: &[String]) -> String {
+fn ctx_context(r: &HirRule, phase: &str, params: &[String], snapshots: &[String]) -> String {
     let head = format!("rule={} phase={}", r.name, phase).replace('"', "'");
+    // 参数值（requires 阶段还没有快照，但参数本身就是契约的前提）。
+    if !params.is_empty() {
+        let items: Vec<String> = params.iter().map(|p| format!("&{}", p)).collect();
+        return format!(
+            "format!(\"{} params={{:?}}\", ({}))",
+            head,
+            items.join(", ")
+        );
+    }
     if snapshots.is_empty() {
         return format!("format!(\"{}\")", head);
     }
@@ -494,6 +503,11 @@ fn ctx_context(r: &HirRule, phase: &str, snapshots: &[String]) -> String {
         head,
         items.join(", ")
     )
+}
+
+/// rule 的参数名列表。
+fn param_names(r: &HirRule) -> Vec<String> {
+    r.params.iter().map(|p| p.name.clone()).collect()
 }
 
 /// 收集 rule 涉及的状态机合法跃迁（状态名 → 跃迁列表）。
@@ -1191,7 +1205,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
                 out.push_str(&format!(
                     "    crate::runtime::assert_or_panic(false, \"requires violated: {}\", &{});\n",
                     req.text,
-                    ctx_context(r, "requires", &[])
+                    ctx_context(r, "requires", &param_names(r), &[])
                 ));
                 continue;
             }
@@ -1202,7 +1216,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
                 "    crate::runtime::assert_or_panic({}, \"requires violated: {}\", &{});\n",
                 gen_expr(&ctx, &comparison_to_expr(cmp)),
                 req.text,
-                ctx_context(r, "requires", &[])
+                ctx_context(r, "requires", &param_names(r), &[])
             ));
         }
     }
@@ -1235,7 +1249,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
             "    crate::runtime::assert_or_panic({}, \"check violated: {}\", &{});\n",
             gen_expr(&ctx, &parse_expr_text(check)),
             check,
-            ctx_context(r, "checks", &snapshot_names(r))
+            ctx_context(r, "checks", &[], &snapshot_names(r))
         ));
     }
 
@@ -1267,7 +1281,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
                 "    crate::runtime::assert_or_panic({}, \"ensures violated: {}\", &{});\n",
                 text,
                 ens.text,
-                ctx_context(r, "ensures", &snapshot_names(r))
+                ctx_context(r, "ensures", &[], &snapshot_names(r))
             ));
         }
     }
@@ -1767,6 +1781,19 @@ mod tests {
         );
         assert!(code.contains("fn sku(&mut self)"), "{}", code);
         assert!(!code.contains("fn account(&mut self)"), "{}", code);
+    }
+
+    #[test]
+    fn requires_context_includes_param_values() {
+        let code = gen_full(
+            "type Qty = Int;
+             rule R(qty: Qty) {
+               contract { requires(qty >= 1); }
+               impl @ai { return Ok(qty); }
+             }",
+        );
+        assert!(code.contains("params={:?}"), "{}", code);
+        assert!(code.contains("&qty"), "{}", code);
     }
 
     #[test]
