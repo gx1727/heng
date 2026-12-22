@@ -446,11 +446,7 @@ fn run_build(paths: &[String], out_dir: &Path, db_mode: &str) -> Result<ExitCode
 
     // 编译。
     let manifest = out_dir.join("Cargo.toml");
-    let status = std::process::Command::new("cargo")
-        .args(["build", "--manifest-path", manifest.to_str().unwrap_or("")])
-        .status()
-        .map_err(|e| format!("无法启动 cargo: {}", e))?;
-    if !status.success() {
+    if !run_cargo(&["build", "--manifest-path", manifest.to_str().unwrap_or("")]) {
         eprintln!("hengc: 生成的 Rust 代码编译失败");
         return Ok(ExitCode::from(1));
     }
@@ -482,11 +478,7 @@ fn run_spec_test(
 
     // 运行测试。
     let manifest = dir.join("Cargo.toml");
-    let status = std::process::Command::new("cargo")
-        .args(["test", "--manifest-path", manifest.to_str().unwrap_or("")])
-        .status()
-        .map_err(|e| format!("无法启动 cargo: {}", e))?;
-    if !status.success() {
+    if !run_cargo(&["test", "--manifest-path", manifest.to_str().unwrap_or("")]) {
         eprintln!("hengc: 生成的契约测试未通过");
         return Ok(ExitCode::from(1));
     }
@@ -496,6 +488,24 @@ fn run_spec_test(
         dir.join("tests/spec_generated.rs").display()
     );
     Ok(ExitCode::from(0))
+}
+
+/// 运行 cargo：先试 `--offline`（用本机缓存，hermetic），失败再联网。
+/// 返回是否成功。
+fn run_cargo(args: &[&str]) -> bool {
+    let mut offline: Vec<&str> = vec!["--offline"];
+    offline.extend_from_slice(args);
+    match std::process::Command::new("cargo").args(&offline).status() {
+        Ok(st) if st.success() => return true,
+        Ok(_) | Err(_) => {}
+    }
+    match std::process::Command::new("cargo").args(args).status() {
+        Ok(st) => st.success(),
+        Err(e) => {
+            eprintln!("hengc: 无法启动 cargo: {}", e);
+            false
+        }
+    }
 }
 
 fn collect_heng_files(dir: &Path) -> Vec<PathBuf> {
