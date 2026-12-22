@@ -199,6 +199,27 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mode = db_mode.clone().unwrap_or_else(|| "memory".to_string());
             run_spec_test(&hir, &dir, &mode, &features)
         }
+        "lsp" => {
+            use hengc::lsp::rpc::read_message;
+            use hengc::lsp::server::Server;
+            let stdin = std::io::stdin();
+            let mut input = stdin.lock();
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            let mut server = Server::new();
+            loop {
+                let msg = match read_message(&mut input) {
+                    Some(m) => m,
+                    None => break,
+                };
+                if !server.handle(&msg, &mut out) {
+                    break;
+                }
+                use std::io::Write;
+                let _ = out.flush();
+            }
+            Ok(ExitCode::from(0))
+        }
         "view" => {
             let programs = load_programs(&paths)?;
             let mut hir = hengc::hir::HirProgram::default();
