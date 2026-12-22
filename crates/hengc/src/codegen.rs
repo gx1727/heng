@@ -932,7 +932,17 @@ pub fn generate_schema_desc(hir: &HirProgram) -> String {
         let cols: Vec<String> = s
             .fields
             .iter()
-            .map(|f| format!("\"{}\".to_string()", f.name))
+            .map(|f| {
+                let ty = match value_kind(hir, &f.ty) {
+                    "text" => "crate::runtime::ColumnTy::Text",
+                    "bool" => "crate::runtime::ColumnTy::Bool",
+                    _ => "crate::runtime::ColumnTy::BigInt",
+                };
+                format!(
+                    "crate::runtime::ColumnSchema {{ name: \"{}\".into(), ty: {} }}",
+                    f.name, ty
+                )
+            })
             .collect();
         let version_col = match s.fields.iter().position(|f| f.name == "version") {
             Some(i) => format!("Some({})", i),

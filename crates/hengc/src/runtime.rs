@@ -72,9 +72,24 @@ impl std::error::Error for DbError {}
 #[derive(Debug, Clone)]
 pub struct TableSchema {
     pub name: String,
-    pub columns: Vec<String>,
+    pub columns: Vec<ColumnSchema>,
     /// 版本列下标（乐观锁用）。
     pub version_col: Option<usize>,
+}
+
+/// 列的类型（SQLite 忽略它，PostgreSQL 用它建真列）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnTy {
+    BigInt,
+    Text,
+    Bool,
+}
+
+/// 一列。
+#[derive(Debug, Clone)]
+pub struct ColumnSchema {
+    pub name: String,
+    pub ty: ColumnTy,
 }
 
 /// 整个库的表结构。
@@ -387,7 +402,20 @@ mod tests {
         let schema = Schema {
             tables: vec![TableSchema {
                 name: "Row".to_string(),
-                columns: vec!["id".into(), "qty".into(), "version".into()],
+                columns: vec![
+                    ColumnSchema {
+                        name: "id".into(),
+                        ty: ColumnTy::BigInt,
+                    },
+                    ColumnSchema {
+                        name: "qty".into(),
+                        ty: ColumnTy::BigInt,
+                    },
+                    ColumnSchema {
+                        name: "version".into(),
+                        ty: ColumnTy::BigInt,
+                    },
+                ],
                 version_col: Some(2),
             }],
         };

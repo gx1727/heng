@@ -40,9 +40,9 @@ impl SqliteBackend {
                 .enumerate()
                 .map(|(i, c)| {
                     if i == 0 {
-                        format!("\"{}\" INTEGER NOT NULL PRIMARY KEY", c)
+                        format!("\"{}\" INTEGER NOT NULL PRIMARY KEY", c.name)
                     } else {
-                        format!("\"{}\" INTEGER NOT NULL DEFAULT 0", c)
+                        format!("\"{}\" INTEGER NOT NULL DEFAULT 0", c.name)
                     }
                 })
                 .collect();
@@ -98,7 +98,7 @@ impl SqliteBackend {
 fn quoted_columns(ts: &TableSchema) -> String {
     ts.columns
         .iter()
-        .map(|c| format!("\"{}\"", c))
+        .map(|c| format!("\"{}\"", c.name))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -113,7 +113,7 @@ impl Backend for SqliteBackend {
             "SELECT {} FROM \"{}\" WHERE \"{}\" = ?1",
             quoted_columns(ts),
             table,
-            ts.columns[0]
+            ts.columns[0].name
         );
         let mut stmt = conn
             .prepare(&sql)
@@ -166,21 +166,21 @@ impl Backend for SqliteBackend {
             .ok_or_else(|| DbError::Backend(format!("未知表 {}", table)))?;
         let conn = self.conn.borrow();
         let sets: Vec<String> = (0..values.len())
-            .map(|i| format!("\"{}\" = ?{}", ts.columns[i], i + 1))
+            .map(|i| format!("\"{}\" = ?{}", ts.columns[i].name, i + 1))
             .collect();
         let mut sql = format!("UPDATE {} SET {}", table, sets.join(", "));
         let mut args: Vec<Box<dyn rusqlite::ToSql>> =
             values.iter().map(|v| Box::new(Self::to_sql(v)) as Box<dyn rusqlite::ToSql>).collect();
         sql.push_str(&format!(
             " WHERE \"{}\" = ?{}",
-            ts.columns[0],
+            ts.columns[0].name,
             values.len() + 1
         ));
         args.push(Box::new(key));
         if let (Some(vc), Some(ev)) = (ts.version_col, expected_version) {
             sql.push_str(&format!(
                 " AND \"{}\" = ?{}",
-                ts.columns[vc],
+                ts.columns[vc].name,
                 values.len() + 2
             ));
             args.push(Box::new(ev));
