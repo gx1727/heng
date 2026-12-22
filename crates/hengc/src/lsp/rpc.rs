@@ -48,10 +48,9 @@ pub fn read_frame(input: &mut impl Read) -> Option<Vec<u8>> {
     Some(body)
 }
 
-/// 读一条消息。畸形帧返回 `None`（调用方跳过并继续）。
-pub fn read_message(input: &mut impl Read) -> Option<Message> {
-    let body = read_frame(input)?;
-    let v: Value = serde_json::from_slice(&body).ok()?;
+/// 把帧体解析成消息；畸形 JSON 返回 `None`（调用方应跳过并继续）。
+pub fn parse_message(body: &[u8]) -> Option<Message> {
+    let v: Value = serde_json::from_slice(body).ok()?;
     let method = v
         .get("method")
         .and_then(|m| m.as_str())
@@ -60,6 +59,13 @@ pub fn read_message(input: &mut impl Read) -> Option<Message> {
     let params = v.get("params").cloned().unwrap_or(Value::Null);
     let id = v.get("id").cloned();
     Some(Message { id, method, params })
+}
+
+/// 读一条消息。畸形帧返回 `None` —— **调用方无法区分 EOF 与畸形**，
+/// 因此服务器主循环应直接用 `read_frame` + `parse_message`。
+pub fn read_message(input: &mut impl Read) -> Option<Message> {
+    let body = read_frame(input)?;
+    parse_message(&body)
 }
 
 /// 写一条消息。

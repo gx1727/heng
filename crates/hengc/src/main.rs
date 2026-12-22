@@ -200,7 +200,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             run_spec_test(&hir, &dir, &mode, &features)
         }
         "lsp" => {
-            use hengc::lsp::rpc::read_message;
+            use hengc::lsp::rpc::{parse_message, read_frame};
             use hengc::lsp::server::Server;
             let stdin = std::io::stdin();
             let mut input = stdin.lock();
@@ -208,7 +208,13 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut out = stdout.lock();
             let mut server = Server::new();
             use std::io::Write;
-            while let Some(msg) = read_message(&mut input) {
+            // 用 read_frame + parse_message 区分「EOF」与「畸形帧」：
+            // EOF 才退出，畸形帧跳过并继续服务。
+            while let Some(body) = read_frame(&mut input) {
+                let msg = match parse_message(&body) {
+                    Some(m) => m,
+                    None => continue,
+                };
                 if !server.handle(&msg, &mut out) {
                     break;
                 }

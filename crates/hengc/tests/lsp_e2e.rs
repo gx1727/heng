@@ -73,3 +73,30 @@ fn lsp_command_publishes_diagnostics_on_open() {
     drop(stdin);
     let _ = child.wait();
 }
+
+#[test]
+fn malformed_frame_does_not_kill_the_server() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hengc"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 先发一帧畸形 JSON
+    send(&mut stdin, "{ 这不是 JSON");
+    // 服务器必须还活着并响应后续请求
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    );
+    let text = read_frame(&mut stdout);
+    assert!(text.contains("capabilities"), "{}", text);
+
+    send(&mut stdin, r#"{"jsonrpc":"2.0","method":"exit"}"#);
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
