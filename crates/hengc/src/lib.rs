@@ -14,3 +14,4 @@ pub mod runtime;
 pub mod spectest;
 pub mod template;
 pub mod types;
+pub mod view;
