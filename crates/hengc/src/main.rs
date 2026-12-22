@@ -47,6 +47,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut out_dir: Option<String> = None;
     let mut db_mode: Option<String> = None;
     let mut tests_path: Option<String> = None;
+    let mut view_rule: Option<String> = None;
+    let mut view_mode: String = "arch".to_string();
+    let mut view_format: String = "text".to_string();
     let mut features: Vec<String> = Vec::new();
     let mut rule_name: Option<String> = None;
     let mut rule_in: Option<String> = None;
@@ -62,6 +65,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     "json" => Format::Json,
                     other => return Err(format!("未知格式 '{}'", other)),
                 };
+                view_format = v.clone();
                 idx += 1;
             }
             "--out" => {
@@ -76,6 +80,21 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     .get(idx)
                     .ok_or_else(|| "--features 需要取值".to_string())?;
                 features.push(v.clone());
+                idx += 1;
+            }
+            "--rule" => {
+                idx += 1;
+                let v = args.get(idx).ok_or_else(|| "--rule 需要取值".to_string())?;
+                view_rule = Some(v.clone());
+                idx += 1;
+            }
+            "--mode" => {
+                idx += 1;
+                let v = args.get(idx).ok_or_else(|| "--mode 需要取值".to_string())?;
+                if v != "arch" && v != "impl" {
+                    return Err(format!("未知视图模式 '{}'（支持 arch / impl）", v));
+                }
+                view_mode = v.clone();
                 idx += 1;
             }
             "--tests" => {
@@ -169,6 +188,82 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             );
             let mode = db_mode.clone().unwrap_or_else(|| "memory".to_string());
             run_spec_test(&hir, &dir, &mode, &features)
+        }
+        "view" => {
+            let programs = load_programs(&paths)?;
+            let mut hir = hengc::hir::HirProgram::default();
+            for ast in &programs {
+                let h = hengc::hir::build_hir(ast);
+                hir.types.extend(h.types);
+                hir.schemas.extend(h.schemas);
+                hir.states.extend(h.states);
+                hir.enums.extend(h.enums);
+                hir.rules.extend(h.rules);
+            }
+            let covered = match &tests_path {
+                Some(p) => {
+                    let src = std::fs::read_to_string(p)
+                        .map_err(|e| format!("读取 {} 失败: {}", p, e))?;
+                    hengc::coverage::covered_marks(&src)
+                }
+                None => std::collections::HashSet::new(),
+            };
+            let names: Vec<String> = match &view_rule {
+                Some(n) => vec![n.clone()],
+                None => hir.rules.iter().map(|r| r.name.clone()).collect(),
+            };
+            if view_mode == "impl" {
+                let views: Vec<hengc::view::ImplView> = names
+                    .iter()
+                    .filter_map(|n| hengc::view::impl_view(&hir, n, &covered))
+                    .collect();
+                print!("{}", hengc::view::impl_markdown(&views));
+            } else {
+                let views: Vec<hengc::view::ArchView> = names
+                    .iter()
+                    .filter_map(|n| hengc::view::arch_view(&hir, n))
+                    .collect();
+                print!("{}", hengc::view::arch_markdown(&views));
+            }
+            Ok(ExitCode::from(0))
+        }
+        "impact" => {
+            // `hengc impact <改动的名字> <文件>...`
+            if paths.is_empty() {
+                return Err("用法: hengc impact <实体|状态|类型> <文件>...".to_string());
+            }
+            let changed = paths[0].clone();
+            let programs = load_programs(&paths[1..])?;
+            let mut hir = hengc::hir::HirProgram::default();
+            for ast in &programs {
+                let h = hengc::hir::build_hir(ast);
+                hir.types.extend(h.types);
+                hir.schemas.extend(h.schemas);
+                hir.states.extend(h.states);
+                hir.enums.extend(h.enums);
+                hir.rules.extend(h.rules);
+            }
+            let imp = hengc::view::impact_of(&hir, &changed);
+            if view_format == "json" {
+                let out = serde_json::json!({
+                    "changed": imp.changed,
+                    "affected": imp.affected,
+                    "details": imp.details,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("变更 {} 的影响范围：", imp.changed);
+                if imp.affected.is_empty() {
+                    println!("  （没有 rule 依赖它）");
+                }
+                for d in &imp.details {
+                    println!("  {}", d);
+                }
+            }
+            Ok(ExitCode::from(0))
         }
         "coverage" => {
             let programs = load_programs(&paths)?;
