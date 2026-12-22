@@ -101,6 +101,14 @@ fn arch_view_of(hir: &HirProgram, r: &HirRule) -> ArchView {
         .map(|e| (e.kind.clone(), e.target.clone()))
         .collect();
 
+    // 风险标记与 coverage 报告一致（写覆盖是静态可判定的，不需要测试产物）。
+    let empty = std::collections::HashSet::new();
+    let risks = crate::coverage::compute_coverage(hir, &empty)
+        .into_iter()
+        .find(|c| c.rule == r.name)
+        .map(|c| c.gaps)
+        .unwrap_or_default();
+
     ArchView {
         rule: r.name.clone(),
         intent: r.intent.clone(),
@@ -112,7 +120,7 @@ fn arch_view_of(hir: &HirProgram, r: &HirRule) -> ArchView {
         ensures: r.contract.ensures.iter().map(|e| e.text.clone()).collect(),
         effects,
         data_flow: flow,
-        risks: Vec::new(),
+        risks,
     }
 }
 
