@@ -53,3 +53,52 @@ fn spec_test_generates_and_runs_tests() {
     assert!(text.contains("#[test]"), "{}", text);
     assert!(text.contains("reserve_stock"), "{}", text);
 }
+
+#[test]
+fn spec_test_fill_only_generates_missing() {
+    let dir = tmp_dir("fill");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/valid_reserve_stock.heng");
+    let b = hengc()
+        .args([
+            "build",
+            "--out",
+            dir.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(b.status.success());
+
+    // 一份只覆盖了 requires 标记的「已有」测试文件
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    let partial = dir.join("tests/partial.rs");
+    std::fs::write(
+        &partial,
+        "// hengc-contract: requires qty >= 1\n#[test]\nfn t() {}\n",
+    )
+    .unwrap();
+
+    let o = hengc()
+        .args([
+            "spec",
+            "test",
+            "--fill",
+            partial.to_str().unwrap(),
+            "--out",
+            dir.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "fill 失败: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let generated = std::fs::read_to_string(dir.join("tests/spec_generated.rs")).unwrap();
+    assert!(
+        !generated.contains("requires_fill"),
+        "已覆盖的 requires 不应再生成:\n{}",
+        generated
+    );
+}

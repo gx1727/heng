@@ -541,6 +541,34 @@ pub fn gen_expr(ctx: &CodegenCtx, expr: &Expr) -> String {
             format!("{}.{}", base_text, name)
         }
         Expr::Call { callee, args } => {
+            // `transition(cur, Target, expected_version: v)` 有专门的生成规则。
+            if let Expr::Ident(f) = &**callee {
+                if f == "transition" {
+                    let cur = match args.first() {
+                        Some(Arg::Positional(e)) => gen_expr(ctx, e),
+                        _ => "todo!()".to_string(),
+                    };
+                    let target = match args.get(1) {
+                        Some(Arg::Positional(e)) => gen_expr(ctx, e),
+                        _ => "todo!()".to_string(),
+                    };
+                    let ver = match args.iter().find_map(|a| match a {
+                        Arg::Named { name, value } if name == "expected_version" => {
+                            Some(format!("Some({})", gen_expr(ctx, value)))
+                        }
+                        _ => None,
+                    }) {
+                        Some(v) => v,
+                        None => "None".to_string(),
+                    };
+                    let state = target.split("::").next().unwrap_or("State").to_string();
+                    let method = format!("transition_{}", snake(&state));
+                    return format!(
+                        "ctx.{}({}, {}, {}).unwrap_or_else(|e| panic!(\"{{}}\", e))",
+                        method, cur, target, ver
+                    );
+                }
+            }
             let a: Vec<String> = args
                 .iter()
                 .map(|x| match x {
@@ -1150,7 +1178,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "    pub fn transition_{}(&mut self, cur: {}, next: {}, expected_version: Option<i64>) -> Result<(), ()> {{",
+            "    pub fn transition_{}(&mut self, cur: {}, next: {}, expected_version: Option<i64>) -> Result<(), String> {{",
             snake(state_name),
             state_name,
             state_name

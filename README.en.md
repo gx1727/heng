@@ -27,7 +27,7 @@ The prototype currently provides:
 
 - **Frontend and HIR**: refined `type`s, `schema` entities, `enum`, `state` machines with legal transitions, and `rule` blocks (`intent` / `idempotency` / `context` / `contract` / `effects` / `impl`) plus `transaction` blocks.
 - **Static checking**: all 15 diagnostic codes in the v0.1 spec (`E101`, `W102`, `W103`, `W104`, `E201`, `E202`, `E301`, `E401`–`E405`, `E501`–`E503`), covering illegal transitions, undeclared effects, early returns inside transactions, unverifiable or under-covered contracts, and contradictory or redundant `requires`.
-- **Runtime and codegen**: Rust backend, in-memory and SQLite storage backends, optimistic locking (`expected_version`), transactions with `on_abort` rollback, outbox enqueueing, and contract assertion context.
+- **Runtime and codegen**: Rust backend, in-memory / SQLite / PostgreSQL storage backends, optimistic locking (`expected_version`), transactions with `on_abort` rollback, outbox enqueueing, and contract assertion context.
 - **CLI**: `hengc check`, `hengc contract`, `hengc coverage`, `hengc build`, and `hengc new rule`, with deterministic JSON output for diagnostics and reports.
 
 Capabilities not yet implemented are listed in [Status and roadmap](#status-and-roadmap).
@@ -70,6 +70,20 @@ hengc build --out /tmp/heng-out examples/valid_reserve_stock.heng
 # SQLite backend (rusqlite is fetched on the first build)
 hengc build --db sqlite --out /tmp/heng-sqlite examples/valid_reserve_stock.heng
 HENG_DB_PATH=/tmp/heng.db /tmp/heng-sqlite/target/debug/heng_app
+
+# PostgreSQL backend (postgres is fetched on the first build; HENG_PG_URL sets the connection string)
+hengc build --db postgres --out /tmp/heng-pg examples/valid_reserve_stock.heng
+HENG_PG_URL="host=localhost port=5432 user=postgres password=postgres dbname=heng" \
+  /tmp/heng-pg/target/debug/heng_app
+
+# Fill coverage gaps: generate only the contract tests not yet covered
+hengc spec test --fill /tmp/heng-out/tests --out /tmp/heng-out examples/valid_reserve_stock.heng
+
+# Dual views / impact analysis / LSP
+hengc view examples/valid_reserve_stock.heng                 # architecture/contract view (for humans)
+hengc view --mode impl examples/valid_reserve_stock.heng     # implementation/evidence view (for AI)
+hengc impact Sku examples/valid_reserve_stock.heng           # which rules change when Sku changes
+hengc lsp                                                    # language server (stdio)
 ```
 
 ## CLI overview
@@ -79,7 +93,7 @@ HENG_DB_PATH=/tmp/heng.db /tmp/heng-sqlite/target/debug/heng_app
 | `hengc check [--format text\|json] <files>...` | Frontend-only static checks (no cargo, no database); exits 1 if there are errors |
 | `hengc contract [--format text\|json] <files>...` | Classifies each `requires` clause as always true, unsatisfiable, or runtime-checked; exits 1 if any is unsatisfiable |
 | `hengc coverage [--format text\|json] <files>...` | Reports contract coverage per rule and lists uncovered gaps |
-| `hengc build [--out <dir>] [--db memory\|sqlite] <files>...` | Emits a Rust project and runs `cargo build`; defaults to `heng-out/` |
+| `hengc build [--out <dir>] [--db memory\|sqlite\|postgres] <files>...` | Emits a Rust project and runs `cargo build`; defaults to `heng-out/`; zero-dependency unless `--db` pulls a driver |
 | `hengc new rule --name <Name> [--in <dir>]` | Scans a directory for `.heng` files and writes a zero-diagnostic rule contract skeleton; refuses to overwrite |
 
 ## A taste of the language

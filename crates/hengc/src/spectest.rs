@@ -24,6 +24,125 @@ pub fn contract_marks(hir: &HirProgram) -> Vec<String> {
     out
 }
 
+/// 只生成**未覆盖**的契约测试（按覆盖率缺口补测）。
+///
+/// `covered` 是从已有测试文件里提取到的契约标记（`coverage::covered_marks`）。
+pub fn generate_tests_for_missing(
+    hir: &HirProgram,
+    covered: &std::collections::HashSet<String>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("// 由 hengc spec test --fill 自动生成（只补未覆盖的契约）。\n");
+    out.push_str("use heng_app::app::*;\n\n");
+    out.push_str(
+        "fn make_backend() -> std::rc::Rc<std::cell::RefCell<dyn heng_app::runtime::Backend>> {\n",
+    );
+    out.push_str(
+        "    std::rc::Rc::new(std::cell::RefCell::new(heng_app::runtime::MemoryBackend::new(heng_app::app::schema())))\n        as std::rc::Rc<std::cell::RefCell<dyn heng_app::runtime::Backend>>\n}\n\n",
+    );
+
+    for r in &hir.rules {
+        let fn_name = snake(&r.name);
+        // requires 缺口
+        for (req_idx, req) in r.contract.requires.iter().enumerate() {
+            if covered.contains(&format!("requires {}", req.text)) {
+                continue;
+            }
+            let cmp = match &req.comparison {
+                Some(c) => c,
+                None => continue,
+            };
+            let (name, c) = match (&cmp.lhs, &cmp.rhs) {
+                (crate::ast::Operand::Ident(n), crate::ast::Operand::Literal(c)) => (n.clone(), *c),
+                _ => continue,
+            };
+            let param = match r.params.iter().find(|p| p.name == name) {
+                Some(p) => p,
+                None => continue,
+            };
+            let bad = match cmp.op {
+                crate::ast::CmpOp::Ge => c - 1,
+                crate::ast::CmpOp::Gt => c,
+                crate::ast::CmpOp::Le => c + 1,
+                crate::ast::CmpOp::Lt => c,
+                _ => continue,
+            };
+            let mut args: Vec<(String, String)> = r
+                .params
+                .iter()
+                .map(|q| (q.name.clone(), default_value(hir, &q.ty)))
+                .collect();
+            if let Some(slot) = args.iter_mut().find(|(n, _)| *n == param.name) {
+                slot.1 = bad.to_string();
+            }
+            let arg_list: Vec<String> = args.iter().map(|(_, v)| v.clone()).collect();
+            out.push_str(&format!("// hengc-contract: requires {}\n", req.text));
+            out.push_str(&format!(
+                "#[test]\n#[should_panic(expected = \"契约被违反\")]\nfn {}_requires_fill_{}_{}() {{\n",
+                fn_name,
+                name,
+                req_idx
+            ));
+            out.push_str("    let backend = make_backend();\n");
+            out.push_str("    let mut app = heng_app::app::App::new(backend);\n");
+            for seed in seed_statements(hir, r) {
+                out.push_str(&seed);
+            }
+            out.push_str(&format!(
+                "    let mut ctx = heng_app::app::{}Ctx::new(&mut app);\n",
+                pascal(&fn_name)
+            ));
+            out.push_str(&format!(
+                "    let _ = heng_app::app::{}(&mut ctx{});\n",
+                fn_name,
+                if arg_list.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", arg_list.join(", "))
+                }
+            ));
+            out.push_str("}\n\n");
+        }
+
+        // 跃迁缺口
+        for st in &hir.states {
+            for (from, to) in &st.transitions {
+                let mark = format!("transition {}.{}", st.name, to);
+                if covered.contains(&mark) {
+                    continue;
+                }
+                out.push_str(&format!("// hengc-contract: {}\n", mark));
+                out.push_str(&format!(
+                    "#[test]\nfn {}_transition_fill_{}_{}_{}() {{\n",
+                    fn_name,
+                    st.name.to_lowercase(),
+                    from.to_lowercase(),
+                    to.to_lowercase()
+                ));
+                out.push_str("    let backend = make_backend();\n");
+                out.push_str("    let mut app = heng_app::app::App::new(backend);\n");
+                for seed in seed_statements(hir, r) {
+                    out.push_str(&seed);
+                }
+                out.push_str(&format!(
+                    "    let mut ctx = heng_app::app::{}Ctx::new(&mut app);\n",
+                    pascal(&fn_name)
+                ));
+                out.push_str(&format!(
+                    "    let _ = ctx.transition_{}({}::{}, {}::{}, None);\n",
+                    snake(&st.name),
+                    st.name,
+                    from,
+                    st.name,
+                    to
+                ));
+                out.push_str("}\n\n");
+            }
+        }
+    }
+    out
+}
+
 /// 生成测试文件内容（不含属性测试）。
 pub fn generate_spec_tests(hir: &HirProgram) -> String {
     generate_spec_tests_inner(hir, false)
@@ -312,6 +431,10 @@ fn tests_for_rule(hir: &HirProgram, r: &HirRule) -> String {
         }
         out.push_str(&format!("#[test]\nfn {}_state_transitions() {{\n", fn_name));
         for (from, to) in &st.transitions {
+            out.push_str(&format!(
+                "// hengc-contract: transition {}.{}\n",
+                st.name, to
+            ));
             out.push_str(&format!("    // 合法跃迁 {} -> {}\n", from, to));
             out.push_str("    let backend = make_backend();\n");
             out.push_str("    let mut app = heng_app::app::App::new(backend);\n");
@@ -496,6 +619,54 @@ mod tests {
     fn hir(src: &str) -> HirProgram {
         let ast = Parser::new(Lexer::new(src).tokenize()).parse_program();
         crate::hir::build_hir(&ast)
+    }
+
+    #[test]
+    fn missing_tests_only_cover_uncovered_marks() {
+        let h = hir("type Qty = Int(min: 0);
+             rule R(q: Qty) { contract { requires(q >= 1); } impl @ai {} }");
+        let mut covered = std::collections::HashSet::new();
+        covered.insert("requires q >= 1".to_string());
+        let code = generate_tests_for_missing(&h, &covered);
+        assert!(!code.contains("requires_fill"), "{}", code);
+    }
+
+    #[test]
+    fn missing_tests_generated_when_uncovered() {
+        let h = hir("type Qty = Int(min: 0);
+             rule R(q: Qty) { contract { requires(q >= 1); } impl @ai {} }");
+        let code = generate_tests_for_missing(&h, &std::collections::HashSet::new());
+        assert!(
+            code.contains("// hengc-contract: requires q >= 1"),
+            "{}",
+            code
+        );
+        assert!(code.contains("requires_fill"), "{}", code);
+    }
+
+    #[test]
+    fn missing_transition_tests_generated() {
+        let h = hir("state S { A; B; transitions { A -> B; } }
+             rule R() { impl @ai { transition(cur, S.B, expected_version: v); } }");
+        let code = generate_tests_for_missing(&h, &std::collections::HashSet::new());
+        assert!(
+            code.contains("// hengc-contract: transition S.B"),
+            "{}",
+            code
+        );
+        assert!(code.contains("transition_fill"), "{}", code);
+    }
+
+    #[test]
+    fn generated_transition_tests_carry_marks() {
+        let h = hir("state S { A; B; transitions { A -> B; } }
+             rule R() { impl @ai { transition(cur, S.B, expected_version: v); } }");
+        let code = generate_spec_tests(&h);
+        assert!(
+            code.contains("// hengc-contract: transition S.B"),
+            "{}",
+            code
+        );
     }
 
     #[test]

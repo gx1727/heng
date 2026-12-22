@@ -47,6 +47,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut out_dir: Option<String> = None;
     let mut db_mode: Option<String> = None;
     let mut tests_path: Option<String> = None;
+    let mut fill_path: Option<String> = None;
     let mut no_cache = false;
     let mut show_stats = false;
     let mut view_rule: Option<String> = None;
@@ -105,6 +106,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             }
             "--stats" => {
                 show_stats = true;
+                idx += 1;
+            }
+            "--fill" => {
+                idx += 1;
+                let v = args.get(idx).ok_or_else(|| "--fill 需要取值".to_string())?;
+                fill_path = Some(v.clone());
                 idx += 1;
             }
             "--tests" => {
@@ -197,7 +204,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     .unwrap_or_else(|| DEFAULT_OUT_DIR.to_string()),
             );
             let mode = db_mode.clone().unwrap_or_else(|| "memory".to_string());
-            run_spec_test(&hir, &dir, &mode, &features)
+            run_spec_test(&hir, &dir, &mode, &features, fill_path.as_deref())
         }
         "lsp" => {
             use hengc::lsp::rpc::{parse_message, read_frame};
@@ -234,11 +241,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 hir.rules.extend(h.rules);
             }
             let covered = match &tests_path {
-                Some(p) => {
-                    let src = std::fs::read_to_string(p)
-                        .map_err(|e| format!("读取 {} 失败: {}", p, e))?;
-                    hengc::coverage::covered_marks(&src)
-                }
+                Some(p) => read_covered_marks(p)?,
                 None => std::collections::HashSet::new(),
             };
             let names: Vec<String> = match &view_rule {
@@ -315,11 +318,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             };
             // --tests 提供真实测试产物 → 覆盖率才是真的。
             let covered = match &tests_path {
-                Some(p) => {
-                    let src = std::fs::read_to_string(p)
-                        .map_err(|e| format!("读取 {} 失败: {}", p, e))?;
-                    hengc::coverage::covered_marks(&src)
-                }
+                Some(p) => read_covered_marks(p)?,
                 None => std::collections::HashSet::new(),
             };
             print!("{}", hengc::coverage::coverage_report(&hir, &covered, fmt));
@@ -657,6 +656,7 @@ fn run_spec_test(
     dir: &Path,
     db_mode: &str,
     features: &[String],
+    fill: Option<&str>,
 ) -> Result<ExitCode, String> {
     // 生成项目（若已存在则只更新测试文件）。
     let srcs: Vec<PathBuf> = Vec::new();
@@ -668,10 +668,19 @@ fn run_spec_test(
         ));
     }
     let with_props = features.iter().any(|f| f == "proptest");
-    let tests = if with_props {
-        hengc::spectest::generate_spec_tests_with_props(hir)
-    } else {
-        hengc::spectest::generate_spec_tests(hir)
+    let tests = match fill {
+        // --fill：只生成缺口（未被已有测试覆盖的契约标记）对应的测试。
+        Some(path) => {
+            let covered = read_covered_marks(path)?;
+            hengc::spectest::generate_tests_for_missing(hir, &covered)
+        }
+        None => {
+            if with_props {
+                hengc::spectest::generate_spec_tests_with_props(hir)
+            } else {
+                hengc::spectest::generate_spec_tests(hir)
+            }
+        }
     };
     std::fs::create_dir_all(dir.join("tests")).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("tests/spec_generated.rs"), tests).map_err(|e| e.to_string())?;
@@ -720,6 +729,44 @@ fn run_cargo(args: &[&str]) -> bool {
             false
         }
     }
+}
+
+/// 读取测试产物（文件或目录下所有 .rs）的契约标记。
+fn read_covered_marks(path: &str) -> Result<std::collections::HashSet<String>, String> {
+    let p = std::path::Path::new(path);
+    if p.is_dir() {
+        let mut all = String::new();
+        for f in collect_rs_files(p) {
+            let text = std::fs::read_to_string(&f)
+                .map_err(|e| format!("读取 {} 失败: {}", f.display(), e))?;
+            all.push_str(&text);
+            all.push('\n');
+        }
+        Ok(hengc::coverage::covered_marks(&all))
+    } else {
+        let text =
+            std::fs::read_to_string(p).map_err(|e| format!("读取 {} 失败: {}", p.display(), e))?;
+        Ok(hengc::coverage::covered_marks(&text))
+    }
+}
+
+/// 目录下的所有 .rs 文件（递归）。
+fn collect_rs_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return out,
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(collect_rs_files(&p));
+        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
 }
 
 /// 项目根目录（所有文件的公共父目录）。

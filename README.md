@@ -70,6 +70,20 @@ hengc build --out /tmp/heng-out examples/valid_reserve_stock.heng
 # SQLite 后端（首次构建会拉取 rusqlite）
 hengc build --db sqlite --out /tmp/heng-sqlite examples/valid_reserve_stock.heng
 HENG_DB_PATH=/tmp/heng.db /tmp/heng-sqlite/target/debug/heng_app
+
+# PostgreSQL 后端（首次构建会拉取 postgres；连接串由 HENG_PG_URL 提供）
+hengc build --db postgres --out /tmp/heng-pg examples/valid_reserve_stock.heng
+HENG_PG_URL="host=localhost port=5432 user=postgres password=postgres dbname=heng" \
+  /tmp/heng-pg/target/debug/heng_app
+
+# 按覆盖率缺口补测：只生成未被已有测试覆盖的契约用例
+hengc spec test --fill /tmp/heng-out/tests --out /tmp/heng-out examples/valid_reserve_stock.heng
+
+# 双视图 / 变更影响 / LSP
+hengc view examples/valid_reserve_stock.heng                 # 架构/契约视图（给人）
+hengc view --mode impl examples/valid_reserve_stock.heng     # 实现/证据视图（给 AI）
+hengc impact Sku examples/valid_reserve_stock.heng           # 改了 Sku 影响哪些 rule
+hengc lsp                                                    # 语言服务器（stdio）
 ```
 
 ## 命令一览
@@ -79,7 +93,7 @@ HENG_DB_PATH=/tmp/heng.db /tmp/heng-sqlite/target/debug/heng_app
 | `hengc check [--format text\|json] <文件>...` | 只跑前端的静态检查，不调用 cargo、不连数据库；有 error 时退出码为 1 |
 | `hengc contract [--format text\|json] <文件>...` | 用类型区间静态判定 `requires` 是恒成立、永不可满足还是需运行时断言；存在不可满足前提时退出码为 1 |
 | `hengc coverage [--format text\|json] <文件>...` | 输出每条 rule 的契约覆盖率与未覆盖缺口 |
-| `hengc build [--out <目录>] [--db memory\|sqlite] <文件>...` | 生成 Rust 项目并执行 `cargo build`，默认输出到 `heng-out/` |
+| `hengc build [--out <目录>] [--db memory\|sqlite\|postgres] <文件>...` | 生成 Rust 项目并执行 `cargo build`，默认输出到 `heng-out/`；默认零依赖，`--db` 才引入驱动 |
 | `hengc new rule --name <名字> [--in <目录>]` | 扫描目录中的 `.heng`，生成通过自身检查器（零诊断）的 rule 契约骨架；目标文件已存在时报错且不覆盖 |
 
 ## 语言一瞥
