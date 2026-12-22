@@ -69,11 +69,14 @@ $HENGC spec test --out "$OUT" "$SRC" 2>&1 | grep -E "^test result|契约测试�
 hr "9. 契约覆盖率（补测后闭合）：hengc coverage --tests $OUT/tests $SRC"
 $HENGC coverage --tests "$OUT/tests" "$SRC"
 
-# ── 10. 契约护栏拦截越界副作用 ─────────────────────────────────
-hr "10. 契约护栏：impl 里用了 effects 没声明的写操作 → 编译期拦截"
+# ── 10. 契约护栏：源码里的契约违规在检查期被拦下 ────────────────
+hr "10. 契约护栏：两类典型违规在检查期被拦下（exit 1）"
 set +e
+echo "— 越界副作用：impl 用了 effects 没声明的写操作（E201）"
 $HENGC check examples/e201_undeclared_effect.heng
 echo "exit=$?（应为 1）"
+echo
+echo "— after 快照无从合成：ensures 引用了没有写操作支撑的 wallet_after（E405）"
 $HENGC check examples/e405_after_snapshot_missing.heng
 echo "exit=$?（应为 1）"
 set -e

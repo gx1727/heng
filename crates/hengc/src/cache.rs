@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::facts::ProgramFacts;
 
-pub const CACHE_VERSION: u32 = 2;
+/// 缓存格式版本。**修改检查逻辑或诊断文案时请 +1** —— 缓存按文件内容哈希命中，
+/// 不感知检查器的变更，必须靠版本号整体失效。
+pub const CACHE_VERSION: u32 = 3;
 
 const CACHE_MAGIC: &[u8; 4] = b"HGC2";
 

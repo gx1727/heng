@@ -36,6 +36,19 @@ fn before_entities(rule: &RuleDecl) -> Vec<(String, String)> {
         .collect()
 }
 
+/// 列出 impl 的写操作实体，用于诊断提示。
+fn write_targets_hint(written: &[String]) -> String {
+    if written.is_empty() {
+        "（无）".to_string()
+    } else {
+        written
+            .iter()
+            .map(|e| format!("db.{}", e))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// 收集 rule 中所有写调用涉及的实体。
 fn written_entities(rule: &RuleDecl) -> Vec<String> {
     extract::collect_db_calls(&rule.impl_body)
@@ -107,8 +120,8 @@ pub fn check_contract(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
                             &rule.name,
                             ar.line,
                             format!(
-                                "ensures 引用了 '{}_after'，但 impl 中没有对实体 '{}' 的写操作，after 值无从合成",
-                                ar.base, entity
+                                "ensures 引用了 '{}_after'（对应实体 '{}'），但 impl 里没有对 '{}' 的写操作，after 值无从合成；impl 中的写操作: {}",
+                                ar.base, entity, entity, write_targets_hint(&written)
                             ),
                         ));
                         continue;
@@ -141,8 +154,8 @@ pub fn check_contract(ast: &ProgramAst, diags: &mut Vec<Diagnostic>) {
                         &rule.name,
                         ar.line,
                         format!(
-                            "ensures 引用了 '{}_after'，但既没有 '{}_before' 上下文快照，也没有对同名实体的写操作，after 值无从合成",
-                            ar.base, ar.base
+                            "ensures 引用了 '{}_after'，但 context 里没有 '{}_before' 快照、impl 里也没有对实体 '{}' 的写操作，after 值无从合成；impl 中的写操作: {}",
+                            ar.base, ar.base, ar.base, write_targets_hint(&written)
                         ),
                     ));
                 }

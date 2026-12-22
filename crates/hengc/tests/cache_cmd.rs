@@ -95,3 +95,24 @@ fn binary_cache_is_smaller_than_json() {
         js.len()
     );
 }
+
+#[test]
+fn cache_with_old_version_is_discarded() {
+    let dir = std::env::temp_dir().join("hengc-cache-ver");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut c = CacheFile::default();
+    c.files.insert(
+        "/tmp/a.heng".to_string(),
+        hengc::cache::CachedFile {
+            hash: 7,
+            diagnostics: vec![],
+            facts: Default::default(),
+        },
+    );
+    save(&dir, &c).unwrap();
+    // 篡改版本号（检查器/文案变更时靠版本号整体失效）
+    let mut bytes = std::fs::read(dir.join("cache.hgc")).unwrap();
+    bytes[4] = 0;
+    std::fs::write(dir.join("cache.hgc"), bytes).unwrap();
+    assert!(load(&dir).files.is_empty());
+}
