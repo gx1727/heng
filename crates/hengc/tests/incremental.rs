@@ -27,27 +27,28 @@ fn incremental_equals_full_for_multi_file_program() {
     let dir = std::env::temp_dir().join("hengc-incr-multi");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut files = Vec::new();
-    files.push(write_file(
-        &dir,
-        "types.heng",
-        "type Q = Int(min: 1);\ntype Id = Int;\n",
-    ));
-    files.push(write_file(
-        &dir,
-        "state.heng",
-        "state S { A; B; transitions { A -> B; } }\n",
-    ));
-    files.push(write_file(
-        &dir,
-        "rule1.heng",
-        "rule R1(q: Q) { contract { requires(q >= 1); } effects { write(db.Sku, by: q); } impl @ai {} }\n",
-    ));
-    files.push(write_file(
-        &dir,
-        "rule2.heng",
-        "rule R2() { impl @ai { transition(cur, S.B, expected_version: v); } }\n",
-    ));
+    let files = vec![
+        write_file(
+            &dir,
+            "types.heng",
+            "type Q = Int(min: 1);\ntype Id = Int;\n",
+        ),
+        write_file(
+            &dir,
+            "state.heng",
+            "state S { A; B; transitions { A -> B; } }\n",
+        ),
+        write_file(
+            &dir,
+            "rule1.heng",
+            "rule R1(q: Q) { contract { requires(q >= 1); } effects { write(db.Sku, by: q); } impl @ai {} }\n",
+        ),
+        write_file(
+            &dir,
+            "rule2.heng",
+            "rule R2() { impl @ai { transition(cur, S.B, expected_version: v); } }\n",
+        ),
+    ];
 
     let full = check_files(&files, None);
     let mut cache = hengc::cache::CacheFile::default();
