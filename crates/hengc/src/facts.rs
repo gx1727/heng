@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::ast::{Comparison, ProgramAst};
 
 /// 一个程序的全部跨文件事实。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProgramFacts {
     pub types: Vec<TypeFact>,
     pub states: Vec<StateFact>,
@@ -17,7 +17,7 @@ pub struct ProgramFacts {
 }
 
 /// 类型声明的事实。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypeFact {
     pub name: String,
     pub kind: TypeFactKind,
@@ -25,7 +25,7 @@ pub struct TypeFact {
 }
 
 /// 类型的最终形态（别名已折叠）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TypeFactKind {
     Int {
         min: Option<i64>,
@@ -46,21 +46,21 @@ pub enum TypeFactKind {
 }
 
 /// 状态机的事实。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateFact {
     pub name: String,
     pub transitions: Vec<(String, String)>,
 }
 
 /// schema 实体的事实。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchemaFact {
     pub entity: String,
     pub fields: Vec<FieldFact>,
 }
 
 /// schema 的一个字段。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldFact {
     pub name: String,
     pub ty: String,
@@ -68,7 +68,7 @@ pub struct FieldFact {
 }
 
 /// rule 的事实（跨文件检查需要的部分）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuleFact {
     pub name: String,
     pub params: Vec<ParamFact>,
@@ -81,7 +81,7 @@ pub struct RuleFact {
 }
 
 /// rule 的一个参数。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParamFact {
     pub name: String,
     pub ty: String,
