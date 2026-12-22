@@ -10,6 +10,7 @@ use crate::diagnostic::{codes, Diagnostic};
 /// - 限定名：限定部分必须是某个已声明的 `state`，且该 state 的 `transitions`
 ///   目标集合包含裸名部分。
 /// - 裸名：任意已声明 state 的 `transitions` 目标集合包含该名字。
+///
 /// 跨文件检查：状态跃迁合法性（只看程序事实）。
 pub fn check_state_cross(facts: &crate::facts::ProgramFacts, diags: &mut Vec<Diagnostic>) {
     let allowed_targets: Vec<&str> = facts
