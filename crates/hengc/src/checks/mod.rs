@@ -35,7 +35,7 @@ pub fn check_ast(ast: &ProgramAst) -> Vec<Diagnostic> {
 /// 不变式：增量结果与全量结果逐条相同。
 pub fn check_files(
     files: &[std::path::PathBuf],
-    mut cache: Option<&mut crate::cache::CacheFile>,
+    cache: Option<&mut crate::cache::CacheFile>,
 ) -> Vec<Diagnostic> {
     check_files_with_stats(files, cache).0
 }
