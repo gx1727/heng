@@ -30,7 +30,7 @@ fn corrupted_cache_is_ignored() {
     let dir = std::env::temp_dir().join("hengc-cache-corrupt");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("cache.json"), "{ 这不是 JSON").unwrap();
+    std::fs::write(dir.join("cache.hgc"), b"garbage").unwrap();
     let c = load(&dir);
     assert!(c.files.is_empty());
 }
@@ -74,4 +74,24 @@ fn incremental_result_matches_full_check() {
     f.sort();
     i.sort();
     assert_eq!(f, i);
+}
+
+#[test]
+fn binary_cache_is_smaller_than_json() {
+    let ast = hengc::parser::Parser::new(
+        hengc::lexer::Lexer::new(
+            "type Q = Int(min: 1);\nrule R(q: Q) { contract { requires(q >= 1); } impl @ai {} }",
+        )
+        .tokenize(),
+    )
+    .parse_program();
+    let f = hengc::facts::facts_of(&ast);
+    let bin = hengc::cache_codec::encode(&f);
+    let js = serde_json::to_vec(&f).unwrap();
+    assert!(
+        bin.len() < js.len(),
+        "二进制应比 JSON 小: bin={} js={}",
+        bin.len(),
+        js.len()
+    );
 }
