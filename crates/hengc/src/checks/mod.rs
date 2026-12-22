@@ -131,12 +131,6 @@ pub fn sort_diagnostics(diags: &mut [Diagnostic]) {
     });
 }
 
-#[cfg(test)]
-pub(crate) fn parse_for_test(src: &str) -> crate::ast::ProgramAst {
-    let tokens = crate::lexer::Lexer::new(src).tokenize();
-    crate::parser::Parser::new(tokens).parse_program()
-}
-
 /// 对源文本执行词法、语法与静态检查。
 pub fn check_source(src: &str) -> Vec<Diagnostic> {
     let tokens = Lexer::new(src).tokenize();
