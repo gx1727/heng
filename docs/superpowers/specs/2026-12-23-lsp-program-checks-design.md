@@ -174,3 +174,20 @@ pub fn check_texts(files: &[(PathBuf, String)]) -> Vec<(PathBuf, Diagnostic)> {
 - `E604` 未知 rule 的归属回退到第一个文件。
 
 **需要你拍板**：无（不同意哪条直接说，否则回「继续」我写实施计划并开工）。
+
+---
+
+## 7. 实施结果（2026-12-23）
+
+LSP 三项程序级检查接入已落地（计划：`docs/superpowers/plans/2026-12-23-lsp-program-checks.md`）。
+
+**交付**：
+
+- `checks::check_texts` 扩展：循环内补 `function::check_function_purity` / `check_loops`（A 阶段第一刀时已在 CLI 与 check_texts 两处并存），owner 映射扩到 enums / functions / services 名 / **文件 stem**，并收集 `asts` 与 `ModuleUnit`；循环后在合并 HIR 上跑 `service::check_service`（EntryMode::Auto）、`function::check_function_program`、`modules::check_modules`，按 owner 归属（未知 rule 的 `E604` 回退到第一个文件）。
+- 新增 `tests/lsp_program_checks.rs`（5 例）：`E803` 归属到引用方文件、`E701`、`E604`、**CLI ↔ LSP 一致性**（`code|rule|line` 集合相等，覆盖 E701 + E803 + E604）、`didOpen` 推送 `E803`。
+- 既有 LSP 测试全部保持绿色（无需升级：`lsp_project.rs` / `lsp_project_e2e.rs` 的断言本来就不排斥新增的 E802/E803，`diagnostics_match_cli_for_project` 比对的是库函数 `check_files`，单文件无模块语法 → 零新诊断）。
+- 文档：`guide.md` §10.3 补三类检查与归属/限制约定；README（中英）、CHANGELOG 同步。
+
+**与设计的偏差**：无实质偏差（未新增诊断码，`ALL_CODES` 保持 37；只做诊断，不做 function/module 的补全/跳转/悬停）。
+
+**已知限制**：`W110` 在 LSP 不报；`E604` 的归属回退到第一个文件；补全/跳转/悬停不覆盖 function 与模块名。

@@ -31,7 +31,7 @@ The prototype currently provides:
 - **AI loop**: `hengc new rule` skeletons, `hengc coverage` (computed from real test artifacts via `// hengc-contract:` marks), `hengc spec test` (contract-derived boundary tests), `--fill` gap-only generation, `--features proptest` property tests.
 - **Dual views & impact**: `hengc view` (`arch` for humans / `impl` for AI, with Mermaid state and data-flow diagrams), `hengc impact` (which rules depend on an entity/state/type).
 - **Incremental checking**: `hengc check` with a binary cache (`~/.cache/hengc`), `--stats` / `--no-cache`; incremental results are identical to full runs.
-- **LSP**: `hengc lsp` (diagnostics, completion, definition, hover, document symbols, project-wide cross-file diagnostics).
+- **LSP**: `hengc lsp` (diagnostics, completion, definition, hover, document symbols, project-wide cross-file diagnostics); project-wide diagnostics match `hengc check`, including the `service` / `function` / `modules` program-level checks (`E602`–`E610`, `E701`–`E704`, `E801`–`E806`, `W120`).
 - **CLI**: `check`, `contract`, `coverage`, `build`, `spec test`, `new rule`, `new project`, `view`, `impact`, `lsp`, with deterministic JSON output for diagnostics and reports.
 - **Project model**: a `heng.toml` manifest (name / storage backend / entry mode / service config / source list); every command accepts `--project` and auto-discovers `heng.toml` in the current directory; `hengc new project` scaffolds a project.
 - **Declarative HTTP services**: a `service` block in `.heng` exposes a rule as an HTTP route (method / path template / explicit parameter binding / error variant → status code mapping); the consistency of routes, parameters and error mappings is checked **at compile time** (`E602`–`E610`); `hengc build` produces a program that serves HTTP by default, with zero external dependencies.
@@ -215,6 +215,7 @@ See [`examples/`](examples/) for the complete example. `e101_*`, `e201_*`, `e301
 | M6 Language (first cut) | `function` (pure + `E701`–`E703`), `while` / `for` / `break` / `continue` / assignment / ranges, `let mut` codegen | Done |
 | M6 Language (second cut) | Modules & visibility: file = module, `pub` exports, `import` dependencies, `E801`–`E805` / `W120` | Done |
 | M6 Language (third cut) | `import … as` aliases and qualified access (`m.Sku` / `m.OrderStatus.Placed` / `m.Doubled(x)`), `E806` | Done |
+| M6 Language (fourth cut) | LSP project diagnostics wired to `service` / `function` / `modules` program-level checks | Done |
 
 Not yet implemented from the design: `function` declarations, module `import`, loop/closure expressions, user-defined generics and traits. The [design overview](docs/design/overview.md) and [v0.1 spec](docs/design/spec-v0.1.md) (both in Chinese) are authoritative.
 

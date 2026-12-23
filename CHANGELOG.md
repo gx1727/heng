@@ -10,6 +10,7 @@
 
 ### Added
 
+- **LSP 项目级诊断接入三类程序级检查**：`service`（`E602`–`E610`）、`function`（`E701`–`E704`）与模块可见性（`E801`–`E806`、`W120`）现在在 `hengc lsp` 里也会报出，与 `hengc check` 同口径（一致性测试锁定 `code|rule|line` 集合相等）。诊断按名字归属到相关文件（漏 `import` 的 `E803` 落在引用方文件）；`W110` 需工程清单，LSP 不报。
 - **`import … as` 别名与限定访问**：`import models as m;`（命名空间式导入，只能用 `m.X`；不引入未限定名）；限定访问在类型位置（`m.Qty`、`Option<m.Qty>`、`Id<m.Sku>`）、表达式（`m.OrderStatus.Placed`、`m.Doubled(x)`）与 `service` 路由（`-> m.PlaceOrder`）都可用；限定引用天然消歧（不再触发 `E804`）。新诊断 `E806_UNKNOWN_QUALIFIER`；`E805` 扩展为 import 绑定冲突（重复模块 / 重名别名 / 别名与模块名撞名）。
 - **模块与可见性**：`pub` 前缀导出 `type` / `schema`（整块实体）/ `state` / `enum` / `rule` / `function`；`import <模块>;` 引入该模块的导出名。新诊断 `E801_UNKNOWN_MODULE`、`E802_PRIVATE_ACCESS`、`E803_MISSING_IMPORT`、`E804_IMPORT_CONFLICT`、`E805_DUPLICATE_MODULE`、`W120_UNUSED_IMPORT`；`hengc check` 与 `hengc build` 闸门都会报。
 

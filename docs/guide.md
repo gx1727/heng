@@ -695,6 +695,16 @@ hengc lsp     # JSON-RPC over stdio（LSP 3.17 子集）
 `definition`（跳到类型/状态/schema/rule 声明）、`hover`（rule 显示契约摘要）、`documentSymbol`（大纲）。
 `initialize` 时按 `rootUri` 扫描 `.heng` 建立项目索引；文档变更后重算并推送所有已打开文档的诊断。
 
+诊断与 `hengc check` 同口径——包括三类**程序级检查**：
+- `service` 路由检查（`E602`–`E610`）；
+- `function` 纯度与循环控制（`E701`–`E704`）；
+- 模块可见性（`E801`–`E806`、`W120`）。
+
+约定与限制：
+- 诊断按名字归属到相关文件（例如漏 `import` 的 `E803` 落在**引用方**文件）；`E604`（路由指向不存在的 rule）没有归属线索时回退到第一个文件。
+- `W110_SERVICE_ENTRY_IS_DEMO` 依赖工程的 `entry` 模式，LSP 没有 `heng.toml` 上下文 → 不报（CLI 项目模式会报）。
+- 补全 / 跳转 / 悬停目前只覆盖类型、状态、schema、rule；function 与模块名暂不支持。
+
 ---
 
 ## 11. 常见问题与限制
