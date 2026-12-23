@@ -28,6 +28,14 @@ pub struct ImportDecl {
     pub line: usize,
 }
 
+/// 类型参数声明：`T` 或 `T: Numeric`。
+#[derive(Debug, Clone)]
+pub struct TypeParamDecl {
+    pub name: String,
+    pub constraint: Option<String>,
+    pub line: usize,
+}
+
 /// `function` 声明：纯计算单元（无副作用、不得调用 rule）。
 #[derive(Debug, Clone)]
 pub struct FunctionDecl {
@@ -44,6 +52,8 @@ pub struct FunctionDecl {
     pub has_effects: bool,
     pub has_context: bool,
     pub has_idempotency: bool,
+    /// 类型参数列表：`function Max<T: Numeric>(...)`。
+    pub type_params: Vec<TypeParamDecl>,
 }
 
 /// `service` 声明：把 rule 暴露成 HTTP 路由（只做声明，不写业务逻辑）。

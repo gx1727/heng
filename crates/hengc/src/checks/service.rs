@@ -509,6 +509,8 @@ fn bindable_type(hir: &HirProgram, ty: &str) -> bool {
         return match &decl.kind {
             HirTypeKind::Alias { target } => bindable_type(hir, target),
             HirTypeKind::Int { .. } | HirTypeKind::Decimal { .. } | HirTypeKind::Id { .. } => true,
+            // 类型参数不能从 HTTP 输入绑定。
+            HirTypeKind::TypeParam { .. } => false,
         };
     }
     if matches!(

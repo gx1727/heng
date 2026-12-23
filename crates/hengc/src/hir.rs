@@ -15,11 +15,19 @@ pub struct HirProgram {
     pub services: Vec<HirService>,
 }
 
+/// 类型参数（`T` 或 `T: Numeric`）。
+#[derive(Debug, Clone)]
+pub struct HirTypeParam {
+    pub name: String,
+    pub constraint: Option<String>,
+}
+
 /// `function` 声明（纯计算单元）。
 #[derive(Debug, Clone)]
 pub struct HirFunction {
     pub name: String,
     pub line: usize,
+    pub type_params: Vec<HirTypeParam>,
     pub params: Vec<HirParam>,
     pub return_type: Option<String>,
     pub intent: Option<String>,
@@ -89,6 +97,10 @@ pub enum HirTypeKind {
     },
     Alias {
         target: String,
+    },
+    /// function 的类型参数（只存在于 `HirProgram.types`，不进 facts）。
+    TypeParam {
+        name: String,
     },
 }
 
@@ -259,6 +271,14 @@ pub fn build_hir(ast: &ProgramAst) -> HirProgram {
         program.functions.push(HirFunction {
             name: f.name.clone(),
             line: f.line,
+            type_params: f
+                .type_params
+                .iter()
+                .map(|p| HirTypeParam {
+                    name: p.name.clone(),
+                    constraint: p.constraint.clone(),
+                })
+                .collect(),
             params: f
                 .params
                 .iter()
@@ -326,6 +346,21 @@ pub fn build_hir(ast: &ProgramAst) -> HirProgram {
                 .collect(),
         });
     }
+    // 把 function 的类型参数登记为 `TypeParam`，让 `rust_type_name` 映射成裸名
+    // （登记只发生在 HIR；facts 由 AST 抽，不含类型参数）。
+    for f in &ast.functions {
+        for p in &f.type_params {
+            if !program.types.iter().any(|t| t.name == p.name) {
+                program.types.push(HirType {
+                    name: p.name.clone(),
+                    kind: HirTypeKind::TypeParam {
+                        name: p.name.clone(),
+                    },
+                });
+            }
+        }
+    }
+
     // 归一化：HIR 之后只看裸名（限定前缀在 AST 层由 modules 检查消费）。
     let qualifiers = crate::normalize::qualifiers_of(ast);
     crate::normalize::normalize_hir(&mut program, &qualifiers);

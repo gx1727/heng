@@ -103,7 +103,9 @@ pub fn type_interval_hir(ty: &str, hir: &crate::hir::HirProgram) -> Option<Inter
                 })
             }
             crate::hir::HirTypeKind::Alias { target } => current = target.clone(),
-            crate::hir::HirTypeKind::Id { .. } => return None,
+            crate::hir::HirTypeKind::Id { .. } | crate::hir::HirTypeKind::TypeParam { .. } => {
+                return None
+            }
         }
     }
     None

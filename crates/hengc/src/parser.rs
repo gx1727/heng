@@ -757,7 +757,8 @@ impl Parser {
     pub fn parse_rule_decl(&mut self) -> Option<RuleDecl> {
         let line = self.peek().line;
         self.bump(); // `rule`
-        self.parse_rule_like(line)
+        let (name, _) = self.expect_ident()?;
+        self.parse_rule_like(line, name)
     }
 
     /// `function <名字>(...) [: <返回类型>] { ... }`：纯计算单元。
@@ -767,7 +768,10 @@ impl Parser {
     pub fn parse_function_decl(&mut self) -> Option<FunctionDecl> {
         let line = self.peek().line;
         self.bump(); // `function`
-        let rule = self.parse_rule_like(line)?;
+        let (name, _) = self.expect_ident()?;
+        // 可选类型参数列表：`<T: Numeric, U>`。
+        let type_params = self.parse_type_params();
+        let rule = self.parse_rule_like(line, name)?;
         Some(FunctionDecl {
             is_pub: false,
             name: rule.name,
@@ -780,12 +784,53 @@ impl Parser {
             has_idempotency: rule.idempotency.is_some(),
             contract: rule.contract,
             impl_body: rule.impl_body,
+            type_params,
         })
     }
 
-    /// `rule` 与 `function` 共用的声明体解析（关键字已消费；`line` 为关键字所在行）。
-    fn parse_rule_like(&mut self, line: usize) -> Option<RuleDecl> {
-        let (name, _) = self.expect_ident()?;
+    /// 解析类型参数列表：`<T: Numeric, U>`（没有 `<` 时返回空）。
+    fn parse_type_params(&mut self) -> Vec<TypeParamDecl> {
+        let mut out = Vec::new();
+        if !matches!(self.peek().kind, TokenKind::Lt) {
+            return out;
+        }
+        self.bump(); // `<`
+        loop {
+            match self.peek().kind {
+                TokenKind::Gt => {
+                    self.bump();
+                    break;
+                }
+                TokenKind::Eof => break,
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                TokenKind::Ident(_) => {
+                    let line = self.peek().line;
+                    let Some((name, _)) = self.expect_ident() else {
+                        break;
+                    };
+                    let mut constraint = None;
+                    if matches!(self.peek().kind, TokenKind::Colon) {
+                        self.bump();
+                        if let Some((c, _)) = self.expect_ident() {
+                            constraint = Some(c);
+                        }
+                    }
+                    out.push(TypeParamDecl {
+                        name,
+                        constraint,
+                        line,
+                    });
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
+    /// `rule` 与 `function` 共用的声明体解析（关键字与名字已消费；`line` 为关键字所在行）。
+    fn parse_rule_like(&mut self, line: usize, name: String) -> Option<RuleDecl> {
         let params = self.parse_rule_params();
         let mut return_type = None;
         if matches!(self.peek().kind, TokenKind::Colon) {

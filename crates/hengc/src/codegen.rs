@@ -122,6 +122,8 @@ pub fn generate_types(hir: &HirProgram) -> String {
                 );
                 out.push('\n');
             }
+            // 类型参数是泛型函数的占位名，不产出任何 Rust 项。
+            HirTypeKind::TypeParam { .. } => {}
         }
     }
 
@@ -2428,6 +2430,7 @@ fn json_kind_of_rust(hir: &HirProgram, rust: &str) -> JsonKind {
             crate::hir::HirTypeKind::Int { .. } | crate::hir::HirTypeKind::Decimal { .. } => {
                 JsonKind::Int
             }
+            crate::hir::HirTypeKind::TypeParam { .. } => JsonKind::Unsupported,
         };
     }
     if let Some(e) = hir.enums.iter().find(|e| e.name == rust) {
