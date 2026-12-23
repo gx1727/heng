@@ -187,3 +187,27 @@ x = expr;                            // 赋值语句
 **留给下一刀（明确记为后续）**：`import` / `pub` / 模块、泛型与 trait、闭包、`async`、列表字面量、未知调用名检查。
 
 **需要你拍板的只有一件**（若不回复，默认按上面执行）：是否接受「`for` 只覆盖整型区间与 `List<T>` 值，不做类型推断」这个限制。我倾向于接受——类型推断是另一个层面的工程，先让循环可用。
+
+---
+
+## 7. 实施结果（2026-12-23）
+
+A 阶段第一刀已落地，6 个任务全部完成（计划：`docs/superpowers/plans/2026-12-23-language-functions-and-loops.md`）。
+
+**交付**：
+
+- `function` 顶层声明（AST → parser → HIR）：复用 `rule` 的声明体解析（`parse_rule_like`）；`intent` / `contract { requires / ensures }` / `impl`；生成的 Rust 是 `pub fn snake(name) -> Ret`，调用点 `ApplyDiscount(...)` 映射成 `apply_discount(...)`。
+- 语句层：`while (cond) { … }`、`for i in a..b { … }`、`for x in list { … }`、`break;`、`continue;`、`x = e;`；表达式层新增 `Expr::Range`；词法新增 `..` token 并修了数字字面量吞掉 `.` 的问题。
+- `let` 生成的 Rust 绑定一律 `let mut`；Heng 源码里 `mut` 可写可不写（解析后忽略）。
+- 静态检查 `E701`–`E704`：`checks/function.rs`（单文件 AST 的纯度/循环控制检查 + 合并 HIR 的 E702 检查）；`hengc check` 与 `hengc build` 闸门都会报。
+- 文档：`spec-v0.1.md` 诊断表补 4 行（+ 4 行 E601–E610/W110 补齐到 guide）；`guide.md` 新增「3.7 function」与「循环与赋值」；`README.md` / `README.en.md` / `CHANGELOG.md` 同步。
+
+**与设计的偏差**（均记录在执行台账）：
+
+1. `contract.checks` 也算 `E703`（设计只写了 effects / context / idempotency 三个块）——function 没有状态快照，checks 无意义。
+2. `ensure` 指导的 `result` 会被替换成生成的 `__result`（按完整标识符边界，不误伤 `result_ok` 这类名字）—— 让 `ensures(result >= 0)` 可用。
+3. `let mut x = …` 在 Heng 里可写（`mut` 被接受并忽略）。
+4. `collect_db_calls` / `collect_outbox_calls` 扩展为同时扫描 `let` / 赋值的 init 值（此前 `let x = db.Sku.get(..)` 会漏报 E201）。
+5. 区间生成不带括号（`0..3`）。
+
+**已知限制**（写进 CHANGELOG 与手册）：`for` 只覆盖整型区间与 `List<T>` 值、无类型推断；function 的 `ensures` 只覆盖正常返回路径（早退的 `return` 不检查，与 rule 一致）；function 不参与 coverage / spec test / view。
