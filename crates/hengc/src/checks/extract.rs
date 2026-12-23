@@ -25,10 +25,12 @@ pub fn method_of(expr: &Expr) -> Option<(String, String)> {
 /// 收集 `db.<Entity>.<method>(...)` 调用。
 pub fn collect_db_calls(body: &[Stmt]) -> Vec<DbWriteCall> {
     let mut out = Vec::new();
-    walk_stmts(body, &mut |stmt| {
-        if let Stmt::Expr { expr, line } = stmt {
-            collect_db_calls_in(expr, &mut out, *line);
-        }
+    walk_stmts(body, &mut |stmt| match stmt {
+        Stmt::Expr { expr, line } => collect_db_calls_in(expr, &mut out, *line),
+        // `let x = db.Sku.get(..)` 与 `x = db.Sku.get(..)` 同样是副作用调用。
+        Stmt::Let { init, line, .. } => collect_db_calls_in(init, &mut out, *line),
+        Stmt::Assign { value, line, .. } => collect_db_calls_in(value, &mut out, *line),
+        _ => {}
     });
     out
 }
@@ -36,10 +38,11 @@ pub fn collect_db_calls(body: &[Stmt]) -> Vec<DbWriteCall> {
 /// 收集 `outbox.enqueue(event.<Name>(...))` 调用。
 pub fn collect_outbox_calls(body: &[Stmt]) -> Vec<OutboxEnqueueCall> {
     let mut out = Vec::new();
-    walk_stmts(body, &mut |stmt| {
-        if let Stmt::Expr { expr, line } = stmt {
-            collect_outbox_in(expr, &mut out, *line);
-        }
+    walk_stmts(body, &mut |stmt| match stmt {
+        Stmt::Expr { expr, line } => collect_outbox_in(expr, &mut out, *line),
+        Stmt::Let { init, line, .. } => collect_outbox_in(init, &mut out, *line),
+        Stmt::Assign { value, line, .. } => collect_outbox_in(value, &mut out, *line),
+        _ => {}
     });
     out
 }

@@ -90,9 +90,13 @@ pub mod codes {
     pub const E609_ERROR_MAPPING_ON_NON_RESULT: &str = "E609_ERROR_MAPPING_ON_NON_RESULT";
     pub const E610_PARAM_TYPE_NOT_BINDABLE: &str = "E610_PARAM_TYPE_NOT_BINDABLE";
     pub const W110_SERVICE_ENTRY_IS_DEMO: &str = "W110_SERVICE_ENTRY_IS_DEMO";
+    pub const E701_IMPURE_FUNCTION: &str = "E701_IMPURE_FUNCTION";
+    pub const E702_FUNCTION_CALLS_RULE: &str = "E702_FUNCTION_CALLS_RULE";
+    pub const E703_FUNCTION_HAS_EFFECTS: &str = "E703_FUNCTION_HAS_EFFECTS";
+    pub const E704_LOOP_CONTROL_OUTSIDE_LOOP: &str = "E704_LOOP_CONTROL_OUTSIDE_LOOP";
 }
 
-pub const ALL_CODES: [&str; 26] = [
+pub const ALL_CODES: [&str; 30] = [
     codes::E101_INVALID_TRANSITION,
     codes::W102_MISSING_CONCURRENCY_GUARD,
     codes::W103_MISSING_ENSURES,
@@ -119,6 +123,10 @@ pub const ALL_CODES: [&str; 26] = [
     codes::E609_ERROR_MAPPING_ON_NON_RESULT,
     codes::E610_PARAM_TYPE_NOT_BINDABLE,
     codes::W110_SERVICE_ENTRY_IS_DEMO,
+    codes::E701_IMPURE_FUNCTION,
+    codes::E702_FUNCTION_CALLS_RULE,
+    codes::E703_FUNCTION_HAS_EFFECTS,
+    codes::E704_LOOP_CONTROL_OUTSIDE_LOOP,
 ];
 
 #[cfg(test)]
@@ -152,6 +160,6 @@ mod tests {
         for c in ALL_CODES.iter() {
             assert!(seen.insert(*c), "重复诊断码: {}", c);
         }
-        assert_eq!(ALL_CODES.len(), 26);
+        assert_eq!(ALL_CODES.len(), 30);
     }
 }

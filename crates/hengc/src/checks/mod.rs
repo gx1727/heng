@@ -3,11 +3,14 @@
 pub mod contract;
 pub mod effects;
 pub mod extract;
+pub mod function;
 pub mod idempotency;
 pub mod requires_class;
 pub mod service;
 pub mod state;
 pub mod transaction;
+
+use std::path::PathBuf;
 
 use crate::ast::ProgramAst;
 use crate::diagnostic::Diagnostic;
@@ -26,6 +29,8 @@ pub fn check_ast(ast: &ProgramAst) -> Vec<Diagnostic> {
     transaction::check_transactions(ast, &mut diags);
     contract::check_contract(ast, &mut diags);
     idempotency::check_idempotency(ast, &mut diags);
+    function::check_function_purity(ast, &mut diags);
+    function::check_loops(ast, &mut diags);
     requires_class::check_requires(&facts, &mut diags);
     diags.sort_by(|a, b| a.line.cmp(&b.line).then(a.code.cmp(b.code)));
     diags
@@ -84,6 +89,8 @@ pub fn check_files_with_stats(
         transaction::check_transactions(&ast, &mut local);
         contract::check_contract(&ast, &mut local);
         idempotency::check_idempotency(&ast, &mut local);
+        function::check_function_purity(&ast, &mut local);
+        function::check_loops(&ast, &mut local);
         let f = crate::facts::facts_of(&ast);
         diags.extend(local.iter().cloned());
         facts.push(f.clone());
@@ -121,6 +128,27 @@ pub struct CheckStats {
     pub computed: usize,
 }
 
+/// 读一组 `.heng` 文件并合并成 HIR（供需要看到全部声明的检查使用）。
+pub fn merged_hir_of_files(files: &[PathBuf]) -> crate::hir::HirProgram {
+    let mut hir = crate::hir::HirProgram::default();
+    for f in files {
+        let text = match std::fs::read_to_string(f) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let ast = Parser::new(Lexer::new(&text).tokenize()).parse_program();
+        let h = crate::hir::build_hir(&ast);
+        hir.types.extend(h.types);
+        hir.schemas.extend(h.schemas);
+        hir.states.extend(h.states);
+        hir.enums.extend(h.enums);
+        hir.rules.extend(h.rules);
+        hir.functions.extend(h.functions);
+        hir.services.extend(h.services);
+    }
+    hir
+}
+
 /// 用内存中的文本做全量检查（含跨文件检查），诊断带所属文件路径。
 ///
 /// LSP 用它做项目级检查——服务器不一定把文档写到磁盘。
@@ -142,6 +170,8 @@ pub fn check_texts(
         transaction::check_transactions(&ast, &mut local);
         contract::check_contract(&ast, &mut local);
         idempotency::check_idempotency(&ast, &mut local);
+        function::check_function_purity(&ast, &mut local);
+        function::check_loops(&ast, &mut local);
         for d in local {
             out.push((path.clone(), d));
         }

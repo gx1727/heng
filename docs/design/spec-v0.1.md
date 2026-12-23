@@ -197,4 +197,8 @@ rule ReserveStock(
 |`**E608_INVALID_STATUS**`|`ERROR`|错误映射的状态码不在 200 / 201 / 204 / 4xx / 5xx 内|改成合法状态码|
 |`**E609_ERROR_MAPPING_ON_NON_RESULT**`|`ERROR`|rule 不是 `Result` 返回，却声明了错误状态码映射|删掉错误映射，或让 rule 返回 `Result`|
 |`**E610_PARAM_TYPE_NOT_BINDABLE**`|`ERROR`|rule 参数类型无法从 HTTP 输入绑定（仅支持标量 / `Id<T>` / 枚举 / `Option<上述>`）|换用可绑定的类型，或自行在 `impl` 里解析复杂入参|
+|`**E701_IMPURE_FUNCTION**`|`ERROR`|`function` 的 `impl` 里出现 `db.*` 调用、`outbox.enqueue` 或 `transaction` 块|把副作用移到 rule；function 只做纯计算|
+|`**E702_FUNCTION_CALLS_RULE**`|`ERROR`|`function` 体内调用了某条 rule|反向依赖：让 rule 调 function，或把逻辑提成 function|
+|`**E703_FUNCTION_HAS_EFFECTS**`|`ERROR`|`function` 声明了 `effects` / `context` / `idempotency` 块，或写了 `contract.checks`|删掉这些块，改用 `requires` / `ensures`|
+|`**E704_LOOP_CONTROL_OUTSIDE_LOOP**`|`ERROR`|`break` / `continue` 出现在循环体之外|移到 `while` / `for` 循环体内或删掉|
 |`**W110_SERVICE_ENTRY_IS_DEMO**`|`WARN`|工程里有 `service` 块，但入口模式是 `demo`，HTTP 服务不会启动|把 `heng.toml` 的 `entry` 改成 `auto` 或 `custom`|

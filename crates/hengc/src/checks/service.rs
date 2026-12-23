@@ -54,33 +54,18 @@ pub fn check_service_files(
     files: &[std::path::PathBuf],
     entry: Option<EntryMode>,
 ) -> Vec<Diagnostic> {
-    let mut contents: Vec<(std::path::PathBuf, String)> = Vec::new();
     let mut has_service = false;
     for f in files {
-        let text = match std::fs::read_to_string(f) {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        if text.contains("service") {
-            has_service = true;
+        if let Ok(text) = std::fs::read_to_string(f) {
+            if text.contains("service") {
+                has_service = true;
+            }
         }
-        contents.push((f.clone(), text));
     }
     if !has_service {
         return Vec::new();
     }
-    let mut hir = HirProgram::default();
-    for (_, text) in &contents {
-        let ast =
-            crate::parser::Parser::new(crate::lexer::Lexer::new(text).tokenize()).parse_program();
-        let h = crate::hir::build_hir(&ast);
-        hir.types.extend(h.types);
-        hir.schemas.extend(h.schemas);
-        hir.states.extend(h.states);
-        hir.enums.extend(h.enums);
-        hir.rules.extend(h.rules);
-        hir.services.extend(h.services);
-    }
+    let hir = crate::checks::merged_hir_of_files(files);
     check_service_with_project(&hir, entry.unwrap_or(EntryMode::Auto))
 }
 

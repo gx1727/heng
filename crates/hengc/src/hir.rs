@@ -19,6 +19,7 @@ pub struct HirProgram {
 #[derive(Debug, Clone)]
 pub struct HirFunction {
     pub name: String,
+    pub line: usize,
     pub params: Vec<HirParam>,
     pub return_type: Option<String>,
     pub intent: Option<String>,
@@ -257,6 +258,7 @@ pub fn build_hir(ast: &ProgramAst) -> HirProgram {
     for f in &ast.functions {
         program.functions.push(HirFunction {
             name: f.name.clone(),
+            line: f.line,
             params: f
                 .params
                 .iter()

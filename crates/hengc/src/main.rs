@@ -600,6 +600,7 @@ fn run_check(
     let (mut diags, stats) = hengc::checks::check_files_with_stats(&files, cache.as_mut());
     // `service` 块需要看到全部 rule 与类型声明，因此在合并后的 HIR 上单独检查一次。
     diags.extend(hengc::checks::service::check_service_files(&files, entry));
+    diags.extend(hengc::checks::function::check_function_files(&files));
     hengc::checks::sort_diagnostics(&mut diags);
     if use_cache {
         if let Some(c) = cache.as_ref() {
