@@ -11,6 +11,43 @@ pub struct HirProgram {
     pub states: Vec<HirState>,
     pub enums: Vec<HirEnum>,
     pub rules: Vec<HirRule>,
+    pub services: Vec<HirService>,
+}
+
+/// `service` 声明（HTTP 路由声明）。
+#[derive(Debug, Clone)]
+pub struct HirService {
+    pub name: String,
+    pub routes: Vec<HirRoute>,
+}
+
+/// 一条路由。
+#[derive(Debug, Clone)]
+pub struct HirRoute {
+    pub method: String,
+    pub path: String,
+    /// 路径占位符名（按出现顺序）。
+    pub path_params: Vec<String>,
+    pub rule: String,
+    pub response: Option<String>,
+    pub bindings: Vec<HirBinding>,
+    pub errors: Vec<HirErrorMapping>,
+    pub line: usize,
+}
+
+/// 参数绑定。
+#[derive(Debug, Clone)]
+pub struct HirBinding {
+    pub source: crate::ast::BindingSource,
+    pub name: String,
+    pub ty: String,
+}
+
+/// 错误变体 → 状态码。
+#[derive(Debug, Clone)]
+pub struct HirErrorMapping {
+    pub variant: String,
+    pub status: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -202,7 +239,58 @@ pub fn build_hir(ast: &ProgramAst) -> HirProgram {
             body: r.impl_body.clone(),
         });
     }
+    for s in &ast.services {
+        program.services.push(HirService {
+            name: s.name.clone(),
+            routes: s
+                .routes
+                .iter()
+                .map(|r| HirRoute {
+                    method: r.method.clone(),
+                    path: r.path.clone(),
+                    path_params: path_placeholders(&r.path),
+                    rule: r.rule.clone(),
+                    response: r.response.clone(),
+                    bindings: r
+                        .bindings
+                        .iter()
+                        .map(|b| HirBinding {
+                            source: b.source,
+                            name: b.name.clone(),
+                            ty: b.ty.clone(),
+                        })
+                        .collect(),
+                    errors: r
+                        .errors
+                        .iter()
+                        .map(|e| HirErrorMapping {
+                            variant: e.variant.clone(),
+                            status: e.status,
+                        })
+                        .collect(),
+                    line: r.line,
+                })
+                .collect(),
+        });
+    }
     program
+}
+
+/// 从路径模板中取出占位符名（按出现顺序）。
+fn path_placeholders(path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = path;
+    while let Some(start) = rest.find('{') {
+        let after = &rest[start + 1..];
+        match after.find('}') {
+            Some(end) => {
+                out.push(after[..end].to_string());
+                rest = &after[end + 1..];
+            }
+            None => break,
+        }
+    }
+    out
 }
 
 /// 解析别名链，得到类型的最终形态。

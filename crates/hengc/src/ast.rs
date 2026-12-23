@@ -11,6 +11,63 @@ pub struct ProgramAst {
     pub schemas: Vec<SchemaDecl>,
     pub states: Vec<StateDecl>,
     pub rules: Vec<RuleDecl>,
+    pub services: Vec<ServiceDecl>,
+}
+
+/// `service` 声明：把 rule 暴露成 HTTP 路由（只做声明，不写业务逻辑）。
+#[derive(Debug, Clone)]
+pub struct ServiceDecl {
+    pub name: String,
+    pub routes: Vec<RouteDecl>,
+    pub line: usize,
+}
+
+/// 一条路由声明。
+#[derive(Debug, Clone)]
+pub struct RouteDecl {
+    /// HTTP 方法（`GET` / `POST` / ...），语义校验在 `checks::service`。
+    pub method: String,
+    /// 路径模板，如 `/orders/{order_id}`。
+    pub path: String,
+    /// 背后的 rule 名。
+    pub rule: String,
+    /// `as <名字>`：仅用于文档与展示。
+    pub response: Option<String>,
+    /// 参数的显式绑定。
+    pub bindings: Vec<ParamBindingDecl>,
+    /// 错误变体 → HTTP 状态码。
+    pub errors: Vec<ErrorMappingDecl>,
+    pub line: usize,
+}
+
+/// 参数来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingSource {
+    /// 路径占位符。
+    Path,
+    /// 查询串。
+    Query,
+    /// JSON 请求体字段。
+    Body,
+}
+
+/// 参数绑定声明：`path order_id: OrderId;`。
+#[derive(Debug, Clone)]
+pub struct ParamBindingDecl {
+    pub source: BindingSource,
+    /// rule 的参数名。
+    pub name: String,
+    /// 声明的类型（必须与 rule 参数类型一致）。
+    pub ty: String,
+    pub line: usize,
+}
+
+/// 错误变体到状态码的映射：`error OutOfStock -> 409;`。
+#[derive(Debug, Clone)]
+pub struct ErrorMappingDecl {
+    pub variant: String,
+    pub status: u16,
+    pub line: usize,
 }
 
 /// `enum` 声明：用户自定义的枚举（错误类型、状态集合等）。

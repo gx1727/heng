@@ -57,6 +57,11 @@ impl Parser {
                                 ast.rules.push(r);
                             }
                         }
+                        "service" => {
+                            if let Some(s) = self.parse_service_decl() {
+                                ast.services.push(s);
+                            }
+                        }
                         _ => self.skip_to_recovery_point(),
                     }
                 }
@@ -463,6 +468,218 @@ impl Parser {
             transitions,
             line,
         })
+    }
+
+    // ---------- service 解析 ----------
+
+    /// `service <名字> { route ... }`：把 rule 声明成 HTTP 路由。
+    pub fn parse_service_decl(&mut self) -> Option<ServiceDecl> {
+        let line = self.peek().line;
+        self.bump(); // `service`
+        let (name, _) = self.expect_ident()?;
+        let body = self.collect_brace_block()?;
+        let mut routes = Vec::new();
+        let mut sub = Parser::new(body);
+        while !matches!(sub.peek().kind, TokenKind::Eof) {
+            if sub.at_ident("route") {
+                match sub.parse_route_decl() {
+                    Some(r) => routes.push(r),
+                    None => sub.skip_to_recovery_point(),
+                }
+                continue;
+            }
+            sub.bump();
+        }
+        Some(ServiceDecl { name, routes, line })
+    }
+
+    /// `route <METHOD> <path> [-> <Rule>] [as <名字>] [ { ... } ]`
+    fn parse_route_decl(&mut self) -> Option<RouteDecl> {
+        let line = self.peek().line;
+        self.bump(); // `route`
+        let (method, _) = self.expect_ident()?;
+        let path = self.collect_path()?;
+        let mut rule = String::new();
+        let mut response = None;
+        if matches!(self.peek().kind, TokenKind::Arrow) {
+            self.bump();
+            let (r, _) = self.expect_ident()?;
+            rule = r;
+        }
+        if self.at_ident("as") {
+            self.bump();
+            let (r, _) = self.expect_ident()?;
+            response = Some(r);
+        }
+        let mut bindings = Vec::new();
+        let mut errors = Vec::new();
+        if matches!(self.peek().kind, TokenKind::LBrace) {
+            if let Some(body) = self.collect_brace_block() {
+                let mut sub = Parser::new(body);
+                while !matches!(sub.peek().kind, TokenKind::Eof) {
+                    let source = if sub.at_ident("path") {
+                        Some(BindingSource::Path)
+                    } else if sub.at_ident("query") {
+                        Some(BindingSource::Query)
+                    } else if sub.at_ident("body") {
+                        Some(BindingSource::Body)
+                    } else {
+                        None
+                    };
+                    if let Some(source) = source {
+                        let bline = sub.peek().line;
+                        sub.bump();
+                        let (name, _) = match sub.expect_ident() {
+                            Some(v) => v,
+                            None => {
+                                sub.bump();
+                                continue;
+                            }
+                        };
+                        if matches!(sub.peek().kind, TokenKind::Colon) {
+                            sub.bump();
+                        }
+                        let ty = match sub.parse_type_ref() {
+                            Some(t) => t,
+                            None => continue,
+                        };
+                        if matches!(sub.peek().kind, TokenKind::Semi) {
+                            sub.bump();
+                        }
+                        bindings.push(ParamBindingDecl {
+                            source,
+                            name,
+                            ty,
+                            line: bline,
+                        });
+                        continue;
+                    }
+                    if sub.at_ident("error") {
+                        let eline = sub.peek().line;
+                        sub.bump();
+                        let (variant, _) = match sub.expect_ident() {
+                            Some(v) => v,
+                            None => {
+                                sub.bump();
+                                continue;
+                            }
+                        };
+                        if matches!(sub.peek().kind, TokenKind::Arrow) {
+                            sub.bump();
+                        }
+                        let status = match sub.peek().kind {
+                            TokenKind::NumberLit(ref n) => {
+                                let raw = n.clone();
+                                sub.bump();
+                                raw.parse::<u16>().unwrap_or(0)
+                            }
+                            _ => {
+                                sub.bump();
+                                continue;
+                            }
+                        };
+                        if matches!(sub.peek().kind, TokenKind::Semi) {
+                            sub.bump();
+                        }
+                        errors.push(ErrorMappingDecl {
+                            variant,
+                            status,
+                            line: eline,
+                        });
+                        continue;
+                    }
+                    sub.bump();
+                }
+            }
+        }
+        if matches!(self.peek().kind, TokenKind::Semi) {
+            self.bump();
+        }
+        Some(RouteDecl {
+            method,
+            path,
+            rule,
+            response,
+            bindings,
+            errors,
+            line,
+        })
+    }
+
+    /// 收集路径模板：`/orders/{order_id}` → `/orders/{order_id}`。
+    ///
+    /// 词法上路径由 `/`、标识符与 `{标识符}` 拼成，因此这里逐 token 拼接。
+    fn collect_path(&mut self) -> Option<String> {
+        let mut out = String::new();
+        loop {
+            match self.peek().kind {
+                TokenKind::Slash => {
+                    self.bump();
+                    out.push('/');
+                }
+                TokenKind::Ident(ref s) => {
+                    let s = s.clone();
+                    self.bump();
+                    out.push_str(&s);
+                }
+                TokenKind::LBrace => {
+                    self.bump();
+                    let (name, _) = self.expect_ident()?;
+                    if !matches!(self.peek().kind, TokenKind::RBrace) {
+                        return None;
+                    }
+                    self.bump();
+                    out.push('{');
+                    out.push_str(&name);
+                    out.push('}');
+                }
+                _ => break,
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    /// 收集类型引用：`Int`、`Id<Order>`、`Option<Int>`。
+    fn parse_type_ref(&mut self) -> Option<String> {
+        let (name, _) = self.expect_ident()?;
+        let mut out = name;
+        if matches!(self.peek().kind, TokenKind::Lt) {
+            self.bump();
+            out.push('<');
+            let mut depth = 1usize;
+            while depth > 0 {
+                match self.peek().kind {
+                    TokenKind::Eof => return None,
+                    TokenKind::Lt => {
+                        depth += 1;
+                        self.bump();
+                        out.push('<');
+                    }
+                    TokenKind::Gt => {
+                        depth -= 1;
+                        self.bump();
+                        out.push('>');
+                    }
+                    TokenKind::Ident(ref s) => {
+                        let s = s.clone();
+                        self.bump();
+                        out.push_str(&s);
+                    }
+                    TokenKind::Comma => {
+                        self.bump();
+                        out.push(',');
+                    }
+                    _ => {
+                        self.bump();
+                    }
+                }
+            }
+        }
+        Some(out)
     }
 
     // ---------- rule 解析 ----------
