@@ -13,12 +13,23 @@ pub struct ProgramAst {
     pub rules: Vec<RuleDecl>,
     pub functions: Vec<FunctionDecl>,
     pub services: Vec<ServiceDecl>,
+    /// `import <模块>;` 语句（按出现顺序）。
+    pub imports: Vec<ImportDecl>,
+}
+
+/// 一条 `import <模块>;` 语句。
+#[derive(Debug, Clone)]
+pub struct ImportDecl {
+    pub name: String,
+    pub line: usize,
 }
 
 /// `function` 声明：纯计算单元（无副作用、不得调用 rule）。
 #[derive(Debug, Clone)]
 pub struct FunctionDecl {
     pub name: String,
+    /// 是否 `pub` 导出（默认私有，只能本模块用）。
+    pub is_pub: bool,
     pub line: usize,
     pub params: Vec<Param>,
     pub return_type: Option<String>,
@@ -91,6 +102,8 @@ pub struct ErrorMappingDecl {
 #[derive(Debug, Clone)]
 pub struct EnumDecl {
     pub name: String,
+    /// 是否 `pub` 导出（默认私有，只能本模块用）。
+    pub is_pub: bool,
     pub variants: Vec<String>,
     pub line: usize,
 }
@@ -98,6 +111,8 @@ pub struct EnumDecl {
 #[derive(Debug, Clone)]
 pub struct TypeDecl {
     pub name: String,
+    /// 是否 `pub` 导出（默认私有，只能本模块用）。
+    pub is_pub: bool,
     pub kind: TypeKind,
     pub line: usize,
 }
@@ -125,6 +140,8 @@ pub enum TypeKind {
 #[derive(Debug, Clone)]
 pub struct SchemaDecl {
     pub entity: String,
+    /// 是否 `pub` 导出（`pub schema { ... }` 导出块内全部实体）。
+    pub is_pub: bool,
     pub fields: Vec<SchemaField>,
     pub line: usize,
 }
@@ -139,6 +156,8 @@ pub struct SchemaField {
 #[derive(Debug, Clone)]
 pub struct StateDecl {
     pub name: String,
+    /// 是否 `pub` 导出（默认私有，只能本模块用）。
+    pub is_pub: bool,
     pub variants: Vec<String>,
     pub transitions: Vec<TransitionEdge>,
     pub line: usize,
@@ -154,6 +173,8 @@ pub struct TransitionEdge {
 #[derive(Debug, Clone)]
 pub struct RuleDecl {
     pub name: String,
+    /// 是否 `pub` 导出（默认私有，只能本模块用）。
+    pub is_pub: bool,
     pub line: usize,
     /// `impl` 体解析出的语句序列（M2-1 起）。
     pub impl_body: Vec<crate::expr::Stmt>,

@@ -355,6 +355,7 @@ mod tests {
     fn alias_chain_resolves_to_interval() {
         let mut ast = ProgramAst::default();
         ast.types.push(crate::ast::TypeDecl {
+            is_pub: false,
             name: "A".to_string(),
             kind: TypeKind::Alias {
                 target: "B".to_string(),
@@ -362,6 +363,7 @@ mod tests {
             line: 1,
         });
         ast.types.push(crate::ast::TypeDecl {
+            is_pub: false,
             name: "B".to_string(),
             kind: TypeKind::Int {
                 min: Some(1),
@@ -382,6 +384,7 @@ mod tests {
     fn decimal_type_uses_its_own_bounds() {
         let mut ast = ProgramAst::default();
         ast.types.push(crate::ast::TypeDecl {
+            is_pub: false,
             name: "Amount".to_string(),
             kind: TypeKind::Decimal {
                 currency: "CNY".to_string(),

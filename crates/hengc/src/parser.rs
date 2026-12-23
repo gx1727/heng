@@ -33,33 +33,28 @@ impl Parser {
                 TokenKind::Ident(ref name) => {
                     let name = name.clone();
                     match name.as_str() {
-                        "type" => {
-                            if let Some(t) = self.parse_type_decl() {
-                                ast.types.push(t);
+                        "import" => {
+                            let line = self.peek().line;
+                            self.bump();
+                            if let Some((module, _)) = self.expect_ident() {
+                                if matches!(self.peek().kind, TokenKind::Semi) {
+                                    self.bump();
+                                }
+                                ast.imports
+                                    .push(crate::ast::ImportDecl { name: module, line });
                             }
                         }
-                        "schema" => {
-                            let schemas = self.parse_schema_decl();
-                            ast.schemas.extend(schemas);
-                        }
-                        "enum" => {
-                            if let Some(e) = self.parse_enum_decl() {
-                                ast.enums.push(e);
-                            }
-                        }
-                        "state" => {
-                            if let Some(s) = self.parse_state_decl() {
-                                ast.states.push(s);
-                            }
-                        }
-                        "rule" => {
-                            if let Some(r) = self.parse_rule_decl() {
-                                ast.rules.push(r);
-                            }
-                        }
-                        "function" => {
-                            if let Some(f) = self.parse_function_decl() {
-                                ast.functions.push(f);
+                        "pub" => {
+                            self.bump();
+                            let kw = match self.peek().kind {
+                                TokenKind::Ident(ref k) => k.clone(),
+                                _ => {
+                                    self.skip_to_recovery_point();
+                                    continue;
+                                }
+                            };
+                            if !self.parse_named_decl(&mut ast, &kw, true) {
+                                self.skip_to_recovery_point();
                             }
                         }
                         "service" => {
@@ -67,7 +62,11 @@ impl Parser {
                                 ast.services.push(s);
                             }
                         }
-                        _ => self.skip_to_recovery_point(),
+                        other => {
+                            if !self.parse_named_decl(&mut ast, other, false) {
+                                self.skip_to_recovery_point();
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -213,6 +212,54 @@ impl Parser {
 
     // ---------- 声明解析 ----------
 
+    /// 解析一个具名顶层声明（`type` / `schema` / `enum` / `state` / `rule` / `function`）。
+    ///
+    /// `kw` 是关键字（当前 token），`is_pub` 表示是否带 `pub` 前缀。
+    /// 返回 `false` 表示关键字不认识（调用方做恢复）。
+    fn parse_named_decl(&mut self, ast: &mut ProgramAst, kw: &str, is_pub: bool) -> bool {
+        match kw {
+            "type" => {
+                if let Some(mut t) = self.parse_type_decl() {
+                    t.is_pub = is_pub;
+                    ast.types.push(t);
+                }
+            }
+            "schema" => {
+                let mut schemas = self.parse_schema_decl();
+                for s in &mut schemas {
+                    s.is_pub = is_pub;
+                }
+                ast.schemas.extend(schemas);
+            }
+            "enum" => {
+                if let Some(mut e) = self.parse_enum_decl() {
+                    e.is_pub = is_pub;
+                    ast.enums.push(e);
+                }
+            }
+            "state" => {
+                if let Some(mut s) = self.parse_state_decl() {
+                    s.is_pub = is_pub;
+                    ast.states.push(s);
+                }
+            }
+            "rule" => {
+                if let Some(mut r) = self.parse_rule_decl() {
+                    r.is_pub = is_pub;
+                    ast.rules.push(r);
+                }
+            }
+            "function" => {
+                if let Some(mut f) = self.parse_function_decl() {
+                    f.is_pub = is_pub;
+                    ast.functions.push(f);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub fn parse_type_decl(&mut self) -> Option<TypeDecl> {
         let line = self.peek().line;
         self.bump(); // `type`
@@ -227,7 +274,12 @@ impl Parser {
         if matches!(self.peek().kind, TokenKind::Semi) {
             self.bump();
         }
-        Some(TypeDecl { name, kind, line })
+        Some(TypeDecl {
+            name,
+            kind,
+            line,
+            is_pub: false,
+        })
     }
 
     fn parse_type_kind(&mut self) -> Option<TypeKind> {
@@ -377,6 +429,7 @@ impl Parser {
                 });
             }
             schemas.push(SchemaDecl {
+                is_pub: false,
                 entity,
                 fields,
                 line: ent_line,
@@ -409,6 +462,7 @@ impl Parser {
             name,
             variants,
             line,
+            is_pub: false,
         })
     }
 
@@ -472,6 +526,7 @@ impl Parser {
             variants,
             transitions,
             line,
+            is_pub: false,
         })
     }
 
@@ -704,6 +759,7 @@ impl Parser {
         self.bump(); // `function`
         let rule = self.parse_rule_like(line)?;
         Some(FunctionDecl {
+            is_pub: false,
             name: rule.name,
             line: rule.line,
             params: rule.params,
@@ -729,6 +785,7 @@ impl Parser {
         let body = self.collect_brace_block()?;
 
         let mut rule = RuleDecl {
+            is_pub: false,
             name,
             line,
             impl_body: Vec::new(),
