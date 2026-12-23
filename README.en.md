@@ -35,6 +35,7 @@ The prototype currently provides:
 - **CLI**: `check`, `contract`, `coverage`, `build`, `spec test`, `new rule`, `new project`, `view`, `impact`, `lsp`, with deterministic JSON output for diagnostics and reports.
 - **Project model**: a `heng.toml` manifest (name / storage backend / entry mode / service config / source list); every command accepts `--project` and auto-discovers `heng.toml` in the current directory; `hengc new project` scaffolds a project.
 - **Declarative HTTP services**: a `service` block in `.heng` exposes a rule as an HTTP route (method / path template / explicit parameter binding / error variant → status code mapping); the consistency of routes, parameters and error mappings is checked **at compile time** (`E602`–`E610`); `hengc build` produces a program that serves HTTP by default, with zero external dependencies.
+- **`function` and loops**: pure computation units `function` (callable from rules, with `requires` / `ensures`; `db.*` / `transaction` / calling a rule are rejected at compile time via `E701`–`E703`); statement-level `while` / `for` (integer ranges and `List<T>` values) / `break` / `continue` and assignment `x = e`; local bindings are mutable by default.
 
 Capabilities not yet implemented are listed in [Status and roadmap](#status-and-roadmap).
 
@@ -210,6 +211,7 @@ See [`examples/`](examples/) for the complete example. `e101_*`, `e201_*`, `e301
 | M3 AI loop | JSON diagnostics, contract coverage, failure context, contract skeleton generation, Spec-to-Test, gap-filling tests | Done |
 | M4 Experience | Incremental checking (binary cache), dual views, impact analysis, LSP (with project index) | Done |
 | M5 Real services | `heng.toml` project model, declarative `service` blocks, zero-dependency HTTP service, order-service example | Done |
+| M6 Language (first cut) | `function` (pure + `E701`–`E703`), `while` / `for` / `break` / `continue` / assignment / ranges, `let mut` codegen | Done |
 
 Not yet implemented from the design: `function` declarations, module `import`, loop/closure expressions, user-defined generics and traits. The [design overview](docs/design/overview.md) and [v0.1 spec](docs/design/spec-v0.1.md) (both in Chinese) are authoritative.
 

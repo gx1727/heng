@@ -274,6 +274,50 @@ return Ok(ReservationStatus.Reserved);
 | `outbox.enqueue(event.<Name>(…))` | outbox 入队（需在 `effects` 声明 `emit`） |
 | `Ok(x)` / `Err(e)` | `Result` 构造（`Err`/`Ok` 是大写路径） |
 
+循环与赋值（`function` 与 `rule.impl` 都能用）：
+
+```heng
+let mut acc = 0;                    // 局部绑定一律可变（`mut` 可写可不写）
+while (i < n) { { ... } }           // 条件同 if 的写法
+for i in 0..n { acc = acc + i; }    // 整型区间
+for item in items { { ... } }       // List<T> 值
+break;  continue;
+acc = acc + 1;                      // 赋值语句
+```
+
+| 写法 | 含义 |
+|---|---|
+| `let x = e;` | 局部绑定（生成的 Rust 是 `let mut x = e;`） |
+| `x = e;` | 赋值（`x` 必须是已绑定变量） |
+| `while (cond) { … }` | 条件为真时反复执行 |
+| `for i in a..b { … }` | 整型区间迭代（含 `a`，不含 `b`） |
+| `for x in list { … }` | `List<T>` 值迭代 |
+| `break;` / `continue;` | 只能在循环体内（否则 `E704`） |
+
+### 3.7 `function`：纯计算单元
+
+```heng
+function ApplyDiscount(qty: Qty, price: Int): Result<Int, DiscountError> {
+  intent { "按数量打折。" }
+  contract {
+    requires(qty >= 1);
+    ensures(result.is_ok() implies result >= 0);   // ensures 里 `result` 就是返回值
+  }
+  impl {
+    let mut total = price * qty;
+    if (qty >= 10) { total = total - total / 10; }
+    return Ok(total);
+  }
+}
+```
+
+约定：
+
+- **纯计算**：`impl` 里不得有 `db.*` / `outbox` / `transaction`（`E701`）；不得调用 rule（`E702`）；不得写 `effects` / `context` / `idempotency` 块或 `contract.checks`（`E703`）。
+- 可被 rule 与其它 function 调用：`let d = ApplyDiscount(qty, price);`（生成的 Rust 是 `apply_discount(...)`）。
+- 契约：`requires` 在入口断言、`ensures` 在正常返回前断言；失败时 panic 消息带 `function=<名字> phase=requires|ensures`。
+- function 不参与 `coverage` / `spec test` / `view`（没有 effects 与契约覆盖率概念）。
+
 > 命名约定：大写开头是类型/枚举路径（`ReservationStatus.Reserved` → Rust `ReservationStatus::Reserved`），
 > 小写开头是局部变量（`sku.available_qty` 是字段访问）。
 
@@ -519,6 +563,21 @@ hengc spec test --fill /tmp/out/tests --out /tmp/out myproj/*.heng
 | `E501_TYPE_MISMATCH` | ERROR | 类型别名指向未知类型 | 修正别名目标 |
 | `E502_REFINEMENT_VIOLATION` | ERROR | 字面量默认值违反精炼约束 | 修正默认值或放宽约束 |
 | `E503_UNDECLARED_NAME` | ERROR | 引用了未声明的类型 / 实体 / 名称 | 补齐声明 |
+| `E601_PROJECT_INVALID` | ERROR | `heng.toml` 未知配置项 / 缺必填 / 源文件不存在 | 按清单格式修正 `heng.toml` |
+| `E602_INVALID_ROUTE` | ERROR | 路由方法不在 GET/POST/PUT/PATCH/DELETE 或路径模板不合法 | 改正方法名与路径 |
+| `E603_PARAM_BINDING_INVALID` | ERROR | 参数未绑定 / 重复绑定 / 类型不一致 / 路径无占位符 | 补齐 `path` `query` `body` 绑定 |
+| `E604_UNKNOWN_RULE` | ERROR | 路由引用了不存在的 rule | 改正 rule 名或补声明 |
+| `E605_DUPLICATE_ROUTE` | ERROR | 同一 service 内重复的「方法 + 路径」 | 删重复路由或改路径 |
+| `E606_RULE_ROUTED_TWICE` | ERROR | 一条 rule 被多条路由引用 | 合并路由或拆 rule |
+| `E607_ERROR_VARIANT_UNMAPPED` | ERROR | rule 会返回的错误变体缺状态码映射（或映射指向不存在的变体） | 补 `error <变体> -> <状态码>;` |
+| `E608_INVALID_STATUS` | ERROR | 状态码不在 200/201/204/4xx/5xx | 改成合法状态码 |
+| `E609_ERROR_MAPPING_ON_NON_RESULT` | ERROR | 非 `Result` 返回的 rule 写了错误映射 | 删映射或让 rule 返回 `Result` |
+| `E610_PARAM_TYPE_NOT_BINDABLE` | ERROR | rule 参数类型无法从 HTTP 绑定 | 换可绑定类型 |
+| `W110_SERVICE_ENTRY_IS_DEMO` | WARN | 有 `service` 块但 `entry = "demo"` | 把 `entry` 改成 `auto` |
+| `E701_IMPURE_FUNCTION` | ERROR | `function` 里出现 `db.*` / `outbox` / `transaction` | 把副作用移到 rule |
+| `E702_FUNCTION_CALLS_RULE` | ERROR | `function` 调用了 rule | 反向依赖或把逻辑提成 function |
+| `E703_FUNCTION_HAS_EFFECTS` | ERROR | `function` 写了 `effects` / `context` / `idempotency` 或 `contract.checks` | 删掉这些块，改用 `requires`/`ensures` |
+| `E704_LOOP_CONTROL_OUTSIDE_LOOP` | ERROR | `break` / `continue` 在循环外 | 移到 `while` / `for` 内 |
 
 **检查时机分层**（哪些是编译期、哪些是运行时）：
 
@@ -592,7 +651,9 @@ A：因为工程里有 `service` 块时，`entry = "auto"` 会生成 HTTP 服务
 
 **当前语言限制（v0.1）**
 
-- 表达式层：没有 `while`/`for` 循环、闭包、字符串插值；`if` / `match` 可用。
+- 表达式层：循环与赋值已可用（`while` / `for` / `break` / `continue` / `x = e` / `a..b`）；没有闭包、字符串插值、列表字面量。
+- `for` 只覆盖「整型区间」与 `List<T>` 值，不做类型推断（迭代不可迭代的值由 Rust 编译器报错）。
+- `function` 的 `ensures` 只覆盖正常返回路径（早退的 `return` 不检查，与 rule 一致）。
 - 没有用户自定义泛型函数 / trait（只有内置泛型构造器 `Option`/`Result`/`List`/`Map`/`Id`）。
 - 没有模块 `import`（单文件或同批文件共用一套声明）。
 - 精炼类型在生成代码里是 `i64` 别名（`Quantity` 与 `StockQty` 在类型层不区分）；领域 ID 是真正的 newtype。

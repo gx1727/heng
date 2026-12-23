@@ -2,6 +2,20 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **`function` 声明**：与 `rule` 并列的顶层声明，纯计算单元；可被 rule 与其它 function 调用；`contract` 支持 `requires` / `ensures`（`ensures` 里 `result` 就是返回值）。
+- **纯度护栏**：`E701_IMPURE_FUNCTION`（`function` 里出现 `db.*` / `outbox` / `transaction`）、`E702_FUNCTION_CALLS_RULE`（`function` 调 rule）、`E703_FUNCTION_HAS_EFFECTS`（`function` 写 `effects` / `context` / `idempotency` 或 `contract.checks`）。
+- **循环与赋值**：`while (cond) { … }`、`for i in a..b { … }`、`for x in list { … }`、`break;`、`continue;`、`x = e;`；`E704_LOOP_CONTROL_OUTSIDE_LOOP` 拦住循环外的 `break` / `continue`。
+- **局部可变绑定**：生成的 Rust 绑定一律 `let mut`（Heng 源码里写不写 `mut` 都可以）。
+- **区间表达式** `a..b`（词法新增 `..` token；数字字面量不再吞掉区间的小数点）。
+
+### Changed
+
+- `collect_db_calls` / `collect_outbox_calls` 现在也会扫描 `let` / 赋值语句的 init 值（此前只看表达式语句，`let x = db.Sku.get(..)` 会漏报 E201）。
+
 ## [0.1.0] - 2026-12-23
 
 首个可安装的原型版本（crates.io 包名 `hengc`）。
@@ -29,6 +43,7 @@
 ### Known limitations
 
 - 失败路径（`result.is_err() implies X`）的 `ensures` 暂不检查：失败路径是早退，断言点不可达。计划在后续版本用带标签的块重构 rule 函数。
-- 表达式层没有循环 / 闭包 / 字符串插值；没有模块 `import`；没有用户自定义泛型与 trait。
+- 表达式层没有闭包 / 字符串插值 / 列表字面量；没有模块 `import`；没有用户自定义泛型与 trait。
+- `for` 只覆盖整型区间与 `List<T>` 值，不做类型推断。
 - 精炼类型在生成代码里是 `i64` 别名（`Quantity` 与 `StockQty` 在类型层不区分）；领域 ID 是真正的 newtype。
 - HTTP 服务为同步模型（每连接一线程），没有 TLS、鉴权与限流（鉴权钩子已预留）。
