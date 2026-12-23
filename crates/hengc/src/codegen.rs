@@ -1187,7 +1187,7 @@ fn generate_function(
             Some(b) => b.trim(),
             None => ens.text.trim(),
         };
-        let body_text = body_text.replace("result", "__result");
+        let body_text = replace_ident(body_text, "result", "__result");
         let head = format!("function {} ensures violated: {}", f.name, ens.text);
         let context = fn_context(&f.name, "ensures", &params);
         let expr = gen_expr(&ctx, &parse_expr_text(&body_text));
@@ -1214,6 +1214,30 @@ fn generate_function(
         out.push_str("    __result\n");
     }
     out.push_str("}\n\n");
+    out
+}
+
+/// 按**完整标识符**边界替换名字（避免 `result` 误伤 `result_ok` 这类标识符）。
+fn replace_ident(text: &str, from: &str, to: &str) -> String {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(from) {
+        let before_ok = pos == 0 || !is_ident(rest[..pos].chars().last().unwrap_or(' '));
+        let after_idx = pos + from.len();
+        let after_ok =
+            after_idx >= rest.len() || !is_ident(rest[after_idx..].chars().next().unwrap_or(' '));
+        if before_ok && after_ok {
+            out.push_str(&rest[..pos]);
+            out.push_str(to);
+            rest = &rest[after_idx..];
+        } else {
+            let cut = pos + from.len();
+            out.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -2784,6 +2808,22 @@ mod tests {
         };
         let out = gen_stmt(&ctx, &s, 1);
         assert!(out.contains("for i in 0..3 {"), "{}", out);
+    }
+
+    #[test]
+    fn replaces_result_only_as_whole_identifier() {
+        assert_eq!(
+            replace_ident("result >= 0", "result", "__result"),
+            "__result >= 0"
+        );
+        assert_eq!(
+            replace_ident("result_ok > 0", "result", "__result"),
+            "result_ok > 0"
+        );
+        assert_eq!(
+            replace_ident("my_result + result", "result", "__result"),
+            "my_result + __result"
+        );
     }
 
     #[test]
