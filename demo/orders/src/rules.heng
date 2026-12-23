@@ -1,6 +1,8 @@
 // 订单服务的业务规则：下单、查单、取消。
 
-rule PlaceOrder(
+import models;
+
+pub rule PlaceOrder(
   order_id: OrderId,
   sku_id: SkuId,
   qty: Quantity
@@ -65,7 +67,7 @@ rule PlaceOrder(
   }
 }
 
-rule GetOrder(order_id: OrderId): Result<OrderStatus, OrderError> {
+pub rule GetOrder(order_id: OrderId): Result<OrderStatus, OrderError> {
   intent { "查询订单当前状态。" }
 
   context {
@@ -88,7 +90,7 @@ rule GetOrder(order_id: OrderId): Result<OrderStatus, OrderError> {
   }
 }
 
-rule CancelOrder(order_id: OrderId): Result<OrderStatus, OrderError> {
+pub rule CancelOrder(order_id: OrderId): Result<OrderStatus, OrderError> {
   intent { "取消订单：已下单与草稿都可取消，已取消的订单不能重复取消。" }
 
   context {

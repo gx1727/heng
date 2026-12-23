@@ -201,4 +201,10 @@ rule ReserveStock(
 |`**E702_FUNCTION_CALLS_RULE**`|`ERROR`|`function` 体内调用了某条 rule|反向依赖：让 rule 调 function，或把逻辑提成 function|
 |`**E703_FUNCTION_HAS_EFFECTS**`|`ERROR`|`function` 声明了 `effects` / `context` / `idempotency` 块，或写了 `contract.checks`|删掉这些块，改用 `requires` / `ensures`|
 |`**E704_LOOP_CONTROL_OUTSIDE_LOOP**`|`ERROR`|`break` / `continue` 出现在循环体之外|移到 `while` / `for` 循环体内或删掉|
+|`**E801_UNKNOWN_MODULE**`|`ERROR`|`import <模块>;` 找不到同名文件|改正模块名或把文件加入 `[sources].files`|
+|`**E802_PRIVATE_ACCESS**`|`ERROR`|引用了别的模块里没有 `pub` 的声明|给声明加 `pub`，或把它留在本模块内|
+|`**E803_MISSING_IMPORT**`|`ERROR`|引用了别的模块导出的名字却没有 `import` 那个模块|在文件顶部补 `import <模块>;`|
+|`**E804_IMPORT_CONFLICT**`|`ERROR`|两个被导入的模块导出同名名字，或与本地声明同名|只导入一个，或改名|
+|`**E805_DUPLICATE_MODULE**`|`ERROR`|两个文件 stem 相同，或同一模块被 import 两次|改名文件 / 删掉重复的 import|
+|`**W120_UNUSED_IMPORT**`|`WARN`|导入了模块但没有用到它的任何导出名|删掉该 `import`|
 |`**W110_SERVICE_ENTRY_IS_DEMO**`|`WARN`|工程里有 `service` 块，但入口模式是 `demo`，HTTP 服务不会启动|把 `heng.toml` 的 `entry` 改成 `auto` 或 `custom`|

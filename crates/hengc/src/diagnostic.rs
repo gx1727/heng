@@ -94,9 +94,15 @@ pub mod codes {
     pub const E702_FUNCTION_CALLS_RULE: &str = "E702_FUNCTION_CALLS_RULE";
     pub const E703_FUNCTION_HAS_EFFECTS: &str = "E703_FUNCTION_HAS_EFFECTS";
     pub const E704_LOOP_CONTROL_OUTSIDE_LOOP: &str = "E704_LOOP_CONTROL_OUTSIDE_LOOP";
+    pub const E801_UNKNOWN_MODULE: &str = "E801_UNKNOWN_MODULE";
+    pub const E802_PRIVATE_ACCESS: &str = "E802_PRIVATE_ACCESS";
+    pub const E803_MISSING_IMPORT: &str = "E803_MISSING_IMPORT";
+    pub const E804_IMPORT_CONFLICT: &str = "E804_IMPORT_CONFLICT";
+    pub const E805_DUPLICATE_MODULE: &str = "E805_DUPLICATE_MODULE";
+    pub const W120_UNUSED_IMPORT: &str = "W120_UNUSED_IMPORT";
 }
 
-pub const ALL_CODES: [&str; 30] = [
+pub const ALL_CODES: [&str; 36] = [
     codes::E101_INVALID_TRANSITION,
     codes::W102_MISSING_CONCURRENCY_GUARD,
     codes::W103_MISSING_ENSURES,
@@ -127,6 +133,12 @@ pub const ALL_CODES: [&str; 30] = [
     codes::E702_FUNCTION_CALLS_RULE,
     codes::E703_FUNCTION_HAS_EFFECTS,
     codes::E704_LOOP_CONTROL_OUTSIDE_LOOP,
+    codes::E801_UNKNOWN_MODULE,
+    codes::E802_PRIVATE_ACCESS,
+    codes::E803_MISSING_IMPORT,
+    codes::E804_IMPORT_CONFLICT,
+    codes::E805_DUPLICATE_MODULE,
+    codes::W120_UNUSED_IMPORT,
 ];
 
 #[cfg(test)]
@@ -160,6 +172,6 @@ mod tests {
         for c in ALL_CODES.iter() {
             assert!(seen.insert(*c), "重复诊断码: {}", c);
         }
-        assert_eq!(ALL_CODES.len(), 30);
+        assert_eq!(ALL_CODES.len(), 36);
     }
 }

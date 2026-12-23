@@ -1,5 +1,8 @@
 // 订单服务的 HTTP 声明：路由 ↔ rule 一一对应。
 
+import models;
+import rules;
+
 service Orders {
   route POST /orders/{order_id}/items -> PlaceOrder as OrderStatus {
     path order_id: OrderId;

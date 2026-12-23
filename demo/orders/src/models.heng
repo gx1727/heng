@@ -1,17 +1,17 @@
 // 订单服务的领域模型：类型、状态机与实体。
 
-type SkuId = Id<Sku>;
-type OrderId = Id<Order>;
-type Quantity = Int(min: 1);
-type StockQty = Int(min: 0);
+pub type SkuId = Id<Sku>;
+pub type OrderId = Id<Order>;
+pub type Quantity = Int(min: 1);
+pub type StockQty = Int(min: 0);
 
-enum OrderError {
+pub enum OrderError {
   OutOfStock;
   NotFound;
   AlreadyCancelled;
 }
 
-state OrderStatus {
+pub state OrderStatus {
   Draft;
   Placed;
   Cancelled;
@@ -23,7 +23,7 @@ state OrderStatus {
   }
 }
 
-schema {
+pub schema {
   Sku {
     id: SkuId;
     available_qty: StockQty;

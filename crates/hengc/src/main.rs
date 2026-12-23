@@ -601,6 +601,7 @@ fn run_check(
     // `service` 块需要看到全部 rule 与类型声明，因此在合并后的 HIR 上单独检查一次。
     diags.extend(hengc::checks::service::check_service_files(&files, entry));
     diags.extend(hengc::checks::function::check_function_files(&files));
+    diags.extend(hengc::checks::modules::check_module_files(&files));
     hengc::checks::sort_diagnostics(&mut diags);
     if use_cache {
         if let Some(c) = cache.as_ref() {
@@ -859,6 +860,7 @@ fn run_build(
         hengc::checks::function::check_loops(ast, &mut gate);
     }
     gate.extend(hengc::checks::function::check_function_program(&hir));
+    gate.extend(hengc::checks::modules::check_module_files(paths));
     let gate_errors: Vec<&hengc::diagnostic::Diagnostic> = gate
         .iter()
         .filter(|d| d.severity == hengc::diagnostic::Severity::Error)
