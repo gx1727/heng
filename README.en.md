@@ -32,7 +32,9 @@ The prototype currently provides:
 - **Dual views & impact**: `hengc view` (`arch` for humans / `impl` for AI, with Mermaid state and data-flow diagrams), `hengc impact` (which rules depend on an entity/state/type).
 - **Incremental checking**: `hengc check` with a binary cache (`~/.cache/hengc`), `--stats` / `--no-cache`; incremental results are identical to full runs.
 - **LSP**: `hengc lsp` (diagnostics, completion, definition, hover, document symbols, project-wide cross-file diagnostics).
-- **CLI**: `check`, `contract`, `coverage`, `build`, `spec test`, `new rule`, `view`, `impact`, `lsp`, with deterministic JSON output for diagnostics and reports.
+- **CLI**: `check`, `contract`, `coverage`, `build`, `spec test`, `new rule`, `new project`, `view`, `impact`, `lsp`, with deterministic JSON output for diagnostics and reports.
+- **Project model**: a `heng.toml` manifest (name / storage backend / entry mode / service config / source list); every command accepts `--project` and auto-discovers `heng.toml` in the current directory; `hengc new project` scaffolds a project.
+- **Declarative HTTP services**: a `service` block in `.heng` exposes a rule as an HTTP route (method / path template / explicit parameter binding / error variant → status code mapping); the consistency of routes, parameters and error mappings is checked **at compile time** (`E602`–`E610`); `hengc build` produces a program that serves HTTP by default, with zero external dependencies.
 
 Capabilities not yet implemented are listed in [Status and roadmap](#status-and-roadmap).
 
@@ -98,6 +100,19 @@ hengc impact Sku examples/valid_reserve_stock.heng           # which rules chang
 hengc lsp                                                    # language server (stdio)
 ```
 
+# Project manifest + declarative HTTP service
+hengc new project --name orders --in /tmp/orders             # writes heng.toml + src/main.heng
+# Declare a service block in src/*.heng:
+#   service Orders { route POST /orders/{order_id}/items -> PlaceOrder {
+#     path order_id: OrderId; body qty: Quantity;
+#     error OutOfStock -> 409; error NotFound -> 404; } }
+hengc build --project /tmp/orders/heng.toml --out /tmp/orders/out
+/tmp/orders/out/target/debug/orders                        # starts the HTTP service (127.0.0.1:8080)
+curl -X POST http://127.0.0.1:8080/orders/1/items -d '{"sku_id":"1","qty":1}'
+```
+
+A complete order-service example lives in [`demo/orders/`](demo/orders/); step 11 of `bash demo/run.sh` actually runs it.
+
 ## CLI overview
 
 | Command | Purpose |
@@ -107,6 +122,8 @@ hengc lsp                                                    # language server (
 | `hengc coverage [--format text\|json] <files>...` | Reports contract coverage per rule and lists uncovered gaps |
 | `hengc build [--out <dir>] [--db memory\|sqlite\|postgres] <files>...` | Emits a Rust project and runs `cargo build`; defaults to `heng-out/`; zero-dependency unless `--db` pulls a driver |
 | `hengc new rule --name <Name> [--in <dir>]` | Scans a directory for `.heng` files and writes a zero-diagnostic rule contract skeleton; refuses to overwrite |
+| `hengc new project --name <Name> [--in <dir>]` | Writes a project skeleton (`heng.toml` + `src/main.heng`); refuses to overwrite |
+| `[--project <heng.toml>]` (all commands) | Use the project manifest as the input source (sources, backend, entry mode); mutually exclusive with positional files; auto-discovered in the current directory when omitted |
 
 ## A taste of the language
 
@@ -192,6 +209,7 @@ See [`examples/`](examples/) for the complete example. `e101_*`, `e201_*`, `e301
 | M2 Executable | HIR, Rust codegen, transactions / optimistic locking / outbox, memory and SQLite backends, native binary | Done |
 | M3 AI loop | JSON diagnostics, contract coverage, failure context, contract skeleton generation, Spec-to-Test, gap-filling tests | Done |
 | M4 Experience | Incremental checking (binary cache), dual views, impact analysis, LSP (with project index) | Done |
+| M5 Real services | `heng.toml` project model, declarative `service` blocks, zero-dependency HTTP service, order-service example | Done |
 
 Not yet implemented from the design: `function` declarations, module `import`, loop/closure expressions, user-defined generics and traits. The [design overview](docs/design/overview.md) and [v0.1 spec](docs/design/spec-v0.1.md) (both in Chinese) are authoritative.
 

@@ -32,6 +32,8 @@ AI 写代码的瓶颈，已经从「能不能写出来」变成「写出来的�
 - **双视图与变更影响**：`hengc view`（`arch` 给人 / `impl` 给 AI，含 Mermaid 状态机与数据流）、`hengc impact`（改了某实体/状态/类型影响哪些 rule）。
 - **增量校验**：`hengc check` 带二进制缓存（`~/.cache/hengc`），`--stats` / `--no-cache`；增量与全量结果逐条一致。
 - **LSP**：`hengc lsp`（诊断、补全、跳转、悬停、文档符号、项目索引跨文件诊断）。
+- **工程模型**：`heng.toml` 项目清单（名字 / 存储后端 / 入口形态 / 服务配置 / 源文件清单）；所有子命令支持 `--project`，也能自动发现当前目录的 `heng.toml`；`hengc new project` 生成骨架。
+- **声明式 HTTP 服务**：`.heng` 里的 `service` 块把 rule 暴露成 HTTP 路由（方法 / 路径模板 / 显式参数绑定 / 错误变体 → 状态码映射）；路由与 rule、参数与类型、错误映射的一致性在**编译期**校验（`E602`–`E610`）；`hengc build` 出来的程序默认启动 HTTP 服务，零外部依赖。
 
 尚未落地的能力见 [状态与路线图](#状态与路线图)。
 
@@ -97,6 +99,19 @@ hengc impact Sku examples/valid_reserve_stock.heng           # 改了 Sku 影响
 hengc lsp                                                    # 语言服务器（stdio）
 ```
 
+# 工程清单 + 声明式 HTTP 服务
+hengc new project --name orders --in /tmp/orders             # 生成 heng.toml + src/main.heng
+# 在 src/*.heng 里写类型与 rule，并声明 service 块：
+#   service Orders { route POST /orders/{order_id}/items -> PlaceOrder {
+#     path order_id: OrderId; body qty: Quantity;
+#     error OutOfStock -> 409; error NotFound -> 404; } }
+hengc build --project /tmp/orders/heng.toml --out /tmp/orders/out
+/tmp/orders/out/target/debug/orders                        # 启动 HTTP 服务（默认 127.0.0.1:8080）
+curl -X POST http://127.0.0.1:8080/orders/1/items -d '{"sku_id":"1","qty":1}'
+```
+
+完整的订单服务示例见 [`demo/orders/`](demo/orders/)：`bash demo/run.sh` 的第 11 步会真的把它跑起来。
+
 ## 命令一览
 
 | 命令 | 作用 |
@@ -110,6 +125,8 @@ hengc lsp                                                    # 语言服务器�
 | `hengc view [--mode arch\|impl] [--rule <名字>] [--tests <路径>] <文件>...` | 双视图（Markdown + Mermaid）：架构/契约视图给人，实现/证据视图给 AI |
 | `hengc impact [--format text\|json] <实体\|状态\|类型> <文件>...` | 变更影响分析：哪些 rule 依赖该名字 |
 | `hengc lsp` | 语言服务器（stdio，LSP 3.17 子集） |
+| `hengc new project --name <名字> [--in <目录>]` | 生成工程骨架（`heng.toml` + `src/main.heng`）；已存在时报错且不覆盖 |
+| 所有命令的 `[--project <heng.toml>]` | 以工程清单为输入源（源文件、后端、入口形态）；与位置参数互斥；不给时自动发现当前目录的 `heng.toml` |
 
 ## 语言一瞥
 
@@ -196,6 +213,7 @@ rule ReserveStock(
 | M2 可执行 | HIR、Rust 后端 codegen、事务 / 乐观锁 / Outbox、内存与 SQLite 后端、原生二进制 | 已完成 |
 | M3 AI 闭环 | JSON 诊断、契约覆盖率、失败上下文、契约骨架生成、Spec-to-Test、按缺口补测 | 已完成 |
 | M4 体验 | 增量校验（二进制缓存）、双视图、变更影响、LSP（含项目索引） | 已完成 |
+| M5 业务落地 | `heng.toml` 工程模型、声明式 `service` 块、零依赖 HTTP 服务、订单服务示例 | 已完成 |
 
 设计上尚未在当前原型落地的能力：`function` 声明、模块 `import`、循环 / 闭包表达式、用户自定义泛型与 trait 等；以 [设计总纲](docs/design/overview.md) 与 [v0.1 规范草案](docs/design/spec-v0.1.md) 为准。
 

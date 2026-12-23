@@ -1,0 +1,34 @@
+# Changelog
+
+本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+## [0.1.0] - 2026-12-23
+
+首个可安装的原型版本（crates.io 包名 `hengc`）。
+
+### Added
+
+- **语言前端与 HIR**：精炼 `type`、`schema` 实体、`enum`、`state` 状态机与合法跃迁、`rule`（`intent` / `idempotency` / `context` / `contract` / `effects` / `impl`）、`transaction` 事务块。
+- **静态检查**：26 个诊断码（`E1xx`–`E6xx` / `W1xx`），覆盖非法状态跃迁、未声明副作用、事务内提前返回、契约不可验证 / 欠覆盖、`requires` 矛盾或冗余、服务路由与 rule 不一致等。
+- **运行时与代码生成**：Rust 后端；内存 / SQLite / PostgreSQL 三种存储后端；乐观锁（`expected_version`）；事务与 `on_abort` 回滚；Outbox 事件入队；契约断言上下文（panic 消息带 rule / 阶段 / 快照）。
+- **工程模型 `heng.toml`**：项目清单（名字、存储后端、入口形态、服务配置、源文件清单）；所有子命令支持 `--project`，也能自动发现当前目录的 `heng.toml`；`hengc new project` 生成骨架。
+- **声明式服务 `service` 块**：把 rule 暴露成 HTTP 路由（方法 / 路径模板 / 显式参数绑定 / 错误变体 → 状态码映射）；路由与 rule、参数与类型、错误映射的一致性在**编译期**校验（`E602`–`E610`）。
+- **零依赖 HTTP/JSON 运行时**：生成项目自带 `runtime_http`（HTTP/1.1 + JSON 解析序列化），`hengc build` 出来的程序默认启动 HTTP 服务（`entry = "auto"`）。
+- **服务钩子**：`[service] middleware = "src/hooks.rs"` 预留鉴权等扩展点（用户手写 Rust，属逃生舱，不受契约保护）。
+- **AI 协同闭环**：JSON 诊断、契约覆盖率（基于真实测试产物的 `// hengc-contract:` 标记）、`hengc spec test` 契约派生边界测试、`--fill` 按缺口补测、`--features proptest` 属性测试。
+- **双视图与变更影响**：`hengc view`（`arch` 给人 / `impl` 给 AI，含 Mermaid 状态机与数据流）、`hengc impact`。
+- **增量校验**：`hengc check` 带二进制缓存（`~/.cache/hengc`），`--stats` / `--no-cache`；增量与全量结果逐条一致。
+- **LSP**：`hengc lsp`（诊断、补全、跳转、悬停、文档符号、项目索引跨文件诊断）。
+- **示例**：`demo/ledger.heng`（库存预占 + 支付）、`demo/counter.heng`（持久化）、`demo/orders/`（声明式 HTTP 订单服务）；`demo/run.sh` 一键跑通全链路。
+
+### Changed
+
+- 运行时后端句柄从 `Rc<RefCell<dyn Backend>>` 改为 `Arc<Mutex<dyn Backend>>`（`Backend` 增加 `Send` 超界），使生成的服务能按连接并发处理请求。
+- `ensures` 的 `implies` 现在按蕴含语义求值：`result.is_ok() implies X` 只在成功时断言 `X`。
+
+### Known limitations
+
+- 失败路径（`result.is_err() implies X`）的 `ensures` 暂不检查：失败路径是早退，断言点不可达。计划在后续版本用带标签的块重构 rule 函数。
+- 表达式层没有循环 / 闭包 / 字符串插值；没有模块 `import`；没有用户自定义泛型与 trait。
+- 精炼类型在生成代码里是 `i64` 别名（`Quantity` 与 `StockQty` 在类型层不区分）；领域 ID 是真正的 newtype。
+- HTTP 服务为同步模型（每连接一线程），没有 TLS、鉴权与限流（鉴权钩子已预留）。

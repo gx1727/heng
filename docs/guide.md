@@ -17,6 +17,7 @@
 - [9. 诊断码表](#9-诊断码表)
 - [10. 双视图 / 变更影响 / LSP](#10-双视图--变更影响--lsp)
 - [11. 常见问题与限制](#11-常见问题与限制)
+- [12. 工程清单与 HTTP 服务](#12-工程清单与-http-服务)
 
 ---
 
@@ -585,6 +586,10 @@ A：不会。缓存按「文件内容哈希」命中，且**增量结果与全�
 **Q：`spec test` 报「没有 Cargo.toml」？**
 A：`spec test` 在 `hengc build` 生成的项目里工作。先 `hengc build --out <目录> …`，再对同一 `--out` 跑 `spec test`。
 
+**Q：为什么生成的程序现在默认启动 HTTP 服务？**
+A：因为工程里有 `service` 块时，`entry = "auto"` 会生成 HTTP 服务入口（监听 `HENG_HOST`/`HENG_PORT`）。
+想回到演示入口，把 `heng.toml` 的 `entry` 改成 `demo`；想完全自己写入口，改成 `custom` 并在工程根放 `custom_main.rs`。
+
 **当前语言限制（v0.1）**
 
 - 表达式层：没有 `while`/`for` 循环、闭包、字符串插值；`if` / `match` 可用。
@@ -595,7 +600,115 @@ A：`spec test` 在 `hengc build` 生成的项目里工作。先 `hengc build --
 
 ---
 
-## 12. 仓库结构与开发
+## 12. 工程清单与 HTTP 服务
+
+### 12.1 `heng.toml`：工程清单
+
+一个 Heng 工程由 `heng.toml` 描述：
+
+```toml
+[project]
+name = "orders"      # 生成的项目名（crate 名）
+db = "memory"        # memory | sqlite | postgres
+entry = "auto"       # auto | demo | custom
+
+[service]
+host = "127.0.0.1"
+port = 8080
+# middleware = "src/hooks.rs"   # 可选：鉴权等扩展点（用户手写 Rust）
+
+[sources]
+files = ["src/models.heng", "src/rules.heng", "src/service.heng"]
+```
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `[project].name` | 是 | 工程名，同时是生成项目的包名 |
+| `[project].db` | 否 | 存储后端，默认 `memory` |
+| `[project].entry` | 否 | `auto`（有 `service` 块就起 HTTP 服务）/ `demo`（演示入口）/ `custom`（用你自己的 `custom_main.rs`） |
+| `[service].host` / `.port` | 否 | 服务监听地址，默认 `127.0.0.1:8080`；环境变量 `HENG_HOST` / `HENG_PORT` 优先 |
+| `[service].middleware` | 否 | 钩子文件路径（相对工程根），见 12.4 |
+| `[sources].files` | 是 | 源文件清单，顺序即声明顺序 |
+
+用法：
+
+```bash
+hengc new project --name orders --in /tmp/orders   # 生成骨架
+hengc check  --project /tmp/orders/heng.toml       # 以工程为输入
+hengc build  --project /tmp/orders/heng.toml --out /tmp/orders/out
+```
+
+`--project` 与位置参数（文件路径）**互斥**；两者都不给时，`hengc` 会在当前目录（及上级，最多 5 层）自动寻找 `heng.toml`。
+
+### 12.2 `service` 块：把 rule 变成 HTTP 路由
+
+```heng
+service Orders {
+  route POST /orders/{order_id}/items -> PlaceOrder as OrderStatus {
+    path order_id: OrderId;     // 路径占位符
+    body  sku_id: SkuId;         // 请求体字段
+    body  qty: Quantity;
+    error OutOfStock -> 409;     // 错误变体 → HTTP 状态码
+    error NotFound -> 404;
+    error AlreadyCancelled -> 409;
+  }
+
+  route GET /orders/{order_id} -> GetOrder as OrderStatus {
+    path order_id: OrderId;
+    error NotFound -> 404;
+  }
+}
+```
+
+规则：
+
+- **路由与 rule 一一对应**：一条 rule 至多被一条路由引用（`E606`）；路由引用的 rule 必须存在（`E604`）。
+- **参数必须显式绑定**：`path` / `query` / `body` 三选一；路径占位符 `{name}` 本身就是一种 `path` 绑定。rule 的每个参数都要有且只有一个来源（`E603`）。
+- **只支持可从 HTTP 绑定的类型**：标量、`Id<T>`、枚举、以及它们的 `Option<>`（`E610`）。
+- **错误变体必须映射**：rule 实际会返回的每个错误变体都要有 `error <变体> -> <状态码>`（`E607`）；状态码只允许 200 / 201 / 204 / 4xx / 5xx（`E608`）。
+- **编译期校验**：`hengc check` 会报出 `E602`–`E610`；`hengc build` 在生成代码前先跑这些检查，有错就不生成。
+
+### 12.3 运行时行为
+
+| 情况 | 状态码 | 响应体 |
+|---|---|---|
+| 成功 | 200 | 结果的 JSON（`Id<T>` 是字符串，枚举 / 状态是变体名） |
+| 参数缺失 / 类型不对 / 请求体不是 JSON | 400 | `{"error":{"code":"BadRequest","message":"..."}}` |
+| 违反精炼类型取值域（如 `Int(min: 1)` 收到 0） | 422 | `{"error":{"code":"RefinementViolation",...}}` |
+| rule 返回错误 | 映射的状态码 | `{"error":{"code":"<变体名>",...}}` |
+| `checks` 违约 | 409 | `{"error":{"code":"ContractViolation",...}}` |
+| `ensures` 违约（实现跑偏） | 500 | 同上，附带 before / after 上下文 |
+| 路由不存在 / 方法不匹配 | 404 | `{"error":{"code":"NotFound",...}}` |
+
+错误体形状统一为 `{"error": {"code": ..., "message": ..., "context": ...}}`，`context` 只在契约违约时出现。
+
+### 12.4 服务钩子（鉴权预留）
+
+在 `heng.toml` 里写 `middleware = "src/hooks.rs"`，并实现：
+
+```rust
+// src/hooks.rs（用户手写；属逃生舱，不受契约保护）
+use orders::runtime_http::{Request, Response};
+
+pub fn before_request(req: &Request) -> Option<Response> {
+    if req.query_param("token").is_none() {
+        return Some(Response::json(401, "{"error":{"code":"Unauthorized"}}".into()));
+    }
+    None // 放行
+}
+```
+
+钩子在**匹配到路由之后、调用 rule 之前**执行；返回 `Some(response)` 就直接应答。
+
+### 12.5 已知限制
+
+- 失败路径的 `ensures`（`result.is_err() implies ...`）暂不检查：失败路径是早退，断言点不可达。
+- HTTP 服务是同步模型（每连接一线程），没有 TLS、限流与请求追踪。
+- 一次只能启动一个 service 块；一条 rule 至多一条路由。
+
+---
+
+## 13. 仓库结构与开发
 
 ```text
 .
