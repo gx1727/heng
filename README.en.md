@@ -36,7 +36,7 @@ The prototype currently provides:
 - **Project model**: a `heng.toml` manifest (name / storage backend / entry mode / service config / source list); every command accepts `--project` and auto-discovers `heng.toml` in the current directory; `hengc new project` scaffolds a project.
 - **Declarative HTTP services**: a `service` block in `.heng` exposes a rule as an HTTP route (method / path template / explicit parameter binding / error variant → status code mapping); the consistency of routes, parameters and error mappings is checked **at compile time** (`E602`–`E610`); `hengc build` produces a program that serves HTTP by default, with zero external dependencies.
 - **`function` and loops**: pure computation units `function` (callable from rules, with `requires` / `ensures`; `db.*` / `transaction` / calling a rule are rejected at compile time via `E701`–`E703`); statement-level `while` / `for` (integer ranges and `List<T>` values) / `break` / `continue` and assignment `x = e`; local bindings are mutable by default.
-- **Modules and visibility**: one `.heng` file = one module (module name = file stem); `pub` exports top-level declarations, `import <module>;` declares dependencies; referencing a private declaration or forgetting an import is rejected at compile time (`E801`–`E805` / `W120`).
+- **Modules and visibility**: one `.heng` file = one module (module name = file stem); `pub` exports top-level declarations, `import <module>;` declares dependencies and `import <module> as m;` is a namespace import (qualified access `m.Sku` / `m.OrderStatus.Placed` / `m.Doubled(x)`); referencing a private declaration or forgetting an import is rejected at compile time (`E801`–`E806` / `W120`).
 
 Capabilities not yet implemented are listed in [Status and roadmap](#status-and-roadmap).
 
@@ -214,6 +214,7 @@ See [`examples/`](examples/) for the complete example. `e101_*`, `e201_*`, `e301
 | M5 Real services | `heng.toml` project model, declarative `service` blocks, zero-dependency HTTP service, order-service example | Done |
 | M6 Language (first cut) | `function` (pure + `E701`–`E703`), `while` / `for` / `break` / `continue` / assignment / ranges, `let mut` codegen | Done |
 | M6 Language (second cut) | Modules & visibility: file = module, `pub` exports, `import` dependencies, `E801`–`E805` / `W120` | Done |
+| M6 Language (third cut) | `import … as` aliases and qualified access (`m.Sku` / `m.OrderStatus.Placed` / `m.Doubled(x)`), `E806` | Done |
 
 Not yet implemented from the design: `function` declarations, module `import`, loop/closure expressions, user-defined generics and traits. The [design overview](docs/design/overview.md) and [v0.1 spec](docs/design/spec-v0.1.md) (both in Chinese) are authoritative.
 

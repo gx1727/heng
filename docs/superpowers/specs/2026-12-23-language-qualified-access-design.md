@@ -190,3 +190,24 @@ pub fn strip_expr_qualifier(expr: &mut Expr, qualifiers: &HashSet<String>);
 - `demo/orders` 用 `as m` 升级做 dogfood。
 
 **需要你拍板**：无（若不同意上面任何一条直接说，否则回「继续」我按此写实施计划并开工）。
+
+---
+
+## 7. 实施结果（2026-12-23）
+
+A 阶段第三刀已落地，4 个任务完成（计划：`docs/superpowers/plans/2026-12-23-language-qualified-access.md`）。
+
+**交付**：
+
+- `import <模块> [as <别名>];` 语法（`ImportDecl.alias`）；限定类型文本（`m.Qty`、`Option<m.Qty>`、`Id<m.Sku>`、`type X = m.Qty;`）、限定路由名（`-> m.Rule`）解析。
+- `normalize.rs`：`qualifiers_of` / `strip_type_qualifiers` / `strip_expr_qualifier(s)` / `normalize_hir` / `normalize_facts`；`hir::build_hir` 与 `facts::facts_of` 边界归一化（剥前缀），`analysis::type_interval` 也剥；契约文本同样剥。AST 保持限定名。
+- `checks/modules.rs` 适配：`RefSite.qualifier`、别名映射、`import M;` 提供未限定名而 `import M as m;` 只提供限定名、限定引用不触发 E803/E804、`E806_UNKNOWN_QUALIFIER`、`E805` 扩为 import 绑定冲突、W120 认限定用法。
+- `ALL_CODES` 36 → 37；spec 表同步；`demo/orders/src/service.heng` 改用 `import models as m;` / `import rules as r;` 做 dogfood。
+- 用例：`module_parse` +4、`qualified_normalize`（5）、`module_check` +9、`module_build`（1）；文档（guide 3.8 / 诊断表 / 限制、README 中英、CHANGELOG）。
+
+**与设计的偏差**（记录在执行台账）：
+
+1. 归一化实现为「对构建好的 `HirProgram` / `ProgramFacts` 就地剥前缀」（`normalize_hir` / `normalize_facts`），而不是克隆 AST 预归一化。
+2. `parse_type_kind` 的 `Id<…>` 实体与别名目标也改用限定标识符读取（`type SkuId = Id<m.Sku>;` / `type X = m.Qty;`）——Task 1 漏、Task 2 测试暴露。
+
+**已知限制**：不支持选择性导入 `import m::{A, B};` 与重命名导入、嵌套 `mod`；`db.<Entity>` / `match` 模式里的限定名不支持（只有类型位置、表达式路径/调用、service 路由、契约文本剥限定）。

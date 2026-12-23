@@ -357,13 +357,35 @@ service Orders { route POST /orders/{order_id} -> PlaceOrder { ... } }
 | 两个文件 stem 同名，或同一模块 import 两次 | `E805_DUPLICATE_MODULE` |
 | 导入了没用到的模块 | `W120_UNUSED_IMPORT`（warn） |
 
+**命名空间式导入（`as` 别名）**：
+
+```heng
+import models as m;        // 只能用 m.X，不引入未限定名
+import rules as r;
+
+function F(q: m.Qty): Result<m.Money, m.Err> { impl { … } }
+rule R(q: m.Qty): Result<m.Money, m.Err> { impl {
+    let s = m.OrderStatus.Placed;          // 限定路径并成 OrderStatus::Placed
+    let d = m.Doubled(q);                  // 限定调用
+    return Ok(d);
+} }
+service Orders { route POST /x -> r.PlaceOrder { body q: m.Quantity; } }
+```
+
+| 写法 | 未限定名可用？ | 限定访问 |
+|---|---|---|
+| `import models;` | 是（`Sku`） | `models.Sku` 也可用 |
+| `import models as m;` | **否**（写 `Sku` 报 `E803`） | 只能用 `m.Sku` |
+
+限定引用天然消歧（`ma.Qty` 与 `mb.Qty` 可同时出现，不报 `E804`）；前缀不是本文件 import 的模块名 / 别名 → `E806_UNKNOWN_QUALIFIER`。
+
 约定：
 
 - `pub` 可加在 `type` / `schema`（导出块内全部实体）/ `state` / `enum` / `rule` / `function` 前；`service` 块不加（它只是声明路由）。
-- `import <模块>;` 只支持未限定形式（不支持 `as` 别名 / `selective import` / 嵌套 `mod`）。
+- 限制：不支持选择性导入 `import m::{A, B};`、重命名导入与嵌套 `mod`。
 - 模块名 = 文件名 stem：不同目录的同名文件会撞 `E805`，改名即可。
 - 检查**无条件强制**：多文件项目里跨文件引用一律要 `pub` + `import`。
-- 契约文本（`requires` / `ensures` / `checks`）里的名字不纳入模块可见性检查（已知限制）。
+- 契约文本（`requires` / `ensures` / `checks`）里的名字不纳入模块可见性检查（限定前缀会被归一化剥掉）。
 
 ---
 
@@ -628,6 +650,7 @@ hengc spec test --fill /tmp/out/tests --out /tmp/out myproj/*.heng
 | `E804_IMPORT_CONFLICT` | ERROR | 两个被导入模块导出同名名字 / 与本地声明同名 | 只导一个或改名 |
 | `E805_DUPLICATE_MODULE` | ERROR | 两个文件 stem 同名 / 同一模块 import 两次 | 改名文件 / 删重复 import |
 | `W120_UNUSED_IMPORT` | WARN | 导入了模块但没用到它的导出名 | 删掉该 import |
+| `E806_UNKNOWN_QUALIFIER` | ERROR | 限定访问 `q.X` 的前缀不是本文件 import 的模块名或别名 | 顶部补 `import <模块> as q;` 或改正前缀 |
 
 **检查时机分层**（哪些是编译期、哪些是运行时）：
 
@@ -705,7 +728,7 @@ A：因为工程里有 `service` 块时，`entry = "auto"` 会生成 HTTP 服务
 - `for` 只覆盖「整型区间」与 `List<T>` 值，不做类型推断（迭代不可迭代的值由 Rust 编译器报错）。
 - `function` 的 `ensures` 只覆盖正常返回路径（早退的 `return` 不检查，与 rule 一致）。
 - 没有用户自定义泛型函数 / trait（只有内置泛型构造器 `Option`/`Result`/`List`/`Map`/`Id`）。
-- 模块只支持未限定 `import <模块>;`：没有 `as` 别名、限定访问（`m.Sku`）、选择性导入与嵌套 `mod`；模块名 = 文件名 stem。
+- 模块支持 `import <模块>;` 与 `import <模块> as <别名>;`（限定访问 `m.Sku` / `m.OrderStatus.Placed` / `m.Doubled(x)`）；没有选择性导入（`::{A,B}`）、重命名导入与嵌套 `mod`；模块名 = 文件名 stem。
 - 精炼类型在生成代码里是 `i64` 别名（`Quantity` 与 `StockQty` 在类型层不区分）；领域 ID 是真正的 newtype。
 - `transition(...)` 的目标状态请写**限定名**（`State.Variant`）——契约标记按 `State.Variant` 匹配。
 

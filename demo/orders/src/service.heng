@@ -1,25 +1,28 @@
 // 订单服务的 HTTP 声明：路由 ↔ rule 一一对应。
+//
+// 这里演示两种导入：`as m`（命名空间式，只允许 m.X）与 `as r`（同左）。
+// 限定访问在类型位置（m.OrderId）与路由（-> r.PlaceOrder）都可用。
 
-import models;
-import rules;
+import models as m;
+import rules as r;
 
 service Orders {
-  route POST /orders/{order_id}/items -> PlaceOrder as OrderStatus {
-    path order_id: OrderId;
-    body sku_id: SkuId;
-    body qty: Quantity;
+  route POST /orders/{order_id}/items -> r.PlaceOrder as OrderStatus {
+    path order_id: m.OrderId;
+    body sku_id: m.SkuId;
+    body qty: m.Quantity;
     error OutOfStock -> 409;
     error NotFound -> 404;
     error AlreadyCancelled -> 409;
   }
 
-  route GET /orders/{order_id} -> GetOrder as OrderStatus {
-    path order_id: OrderId;
+  route GET /orders/{order_id} -> r.GetOrder as OrderStatus {
+    path order_id: m.OrderId;
     error NotFound -> 404;
   }
 
-  route POST /orders/{order_id}/cancel -> CancelOrder as OrderStatus {
-    path order_id: OrderId;
+  route POST /orders/{order_id}/cancel -> r.CancelOrder as OrderStatus {
+    path order_id: m.OrderId;
     error NotFound -> 404;
     error AlreadyCancelled -> 409;
   }
