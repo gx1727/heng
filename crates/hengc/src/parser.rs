@@ -57,6 +57,11 @@ impl Parser {
                                 ast.rules.push(r);
                             }
                         }
+                        "function" => {
+                            if let Some(f) = self.parse_function_decl() {
+                                ast.functions.push(f);
+                            }
+                        }
                         "service" => {
                             if let Some(s) = self.parse_service_decl() {
                                 ast.services.push(s);
@@ -687,6 +692,33 @@ impl Parser {
     pub fn parse_rule_decl(&mut self) -> Option<RuleDecl> {
         let line = self.peek().line;
         self.bump(); // `rule`
+        self.parse_rule_like(line)
+    }
+
+    /// `function <名字>(...) [: <返回类型>] { ... }`：纯计算单元。
+    ///
+    /// 块结构与 rule 同构（`intent` / `contract` / `impl` 可用；`effects` /
+    /// `context` / `idempotency` 解析出来只为了在检查期报 E703）。
+    pub fn parse_function_decl(&mut self) -> Option<FunctionDecl> {
+        let line = self.peek().line;
+        self.bump(); // `function`
+        let rule = self.parse_rule_like(line)?;
+        Some(FunctionDecl {
+            name: rule.name,
+            line: rule.line,
+            params: rule.params,
+            return_type: rule.return_type,
+            intent: rule.intent,
+            has_effects: !rule.effects.is_empty(),
+            has_context: !rule.context_bindings.is_empty(),
+            has_idempotency: rule.idempotency.is_some(),
+            contract: rule.contract,
+            impl_body: rule.impl_body,
+        })
+    }
+
+    /// `rule` 与 `function` 共用的声明体解析（关键字已消费；`line` 为关键字所在行）。
+    fn parse_rule_like(&mut self, line: usize) -> Option<RuleDecl> {
         let (name, _) = self.expect_ident()?;
         let params = self.parse_rule_params();
         let mut return_type = None;

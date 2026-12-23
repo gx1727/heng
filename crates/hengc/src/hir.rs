@@ -11,7 +11,22 @@ pub struct HirProgram {
     pub states: Vec<HirState>,
     pub enums: Vec<HirEnum>,
     pub rules: Vec<HirRule>,
+    pub functions: Vec<HirFunction>,
     pub services: Vec<HirService>,
+}
+
+/// `function` 声明（纯计算单元）。
+#[derive(Debug, Clone)]
+pub struct HirFunction {
+    pub name: String,
+    pub params: Vec<HirParam>,
+    pub return_type: Option<String>,
+    pub intent: Option<String>,
+    pub contract: HirContract,
+    pub body: Vec<crate::expr::Stmt>,
+    pub has_effects: bool,
+    pub has_context: bool,
+    pub has_idempotency: bool,
 }
 
 /// `service` 声明（HTTP 路由声明）。
@@ -237,6 +252,42 @@ pub fn build_hir(ast: &ProgramAst) -> HirProgram {
                 })
                 .collect(),
             body: r.impl_body.clone(),
+        });
+    }
+    for f in &ast.functions {
+        program.functions.push(HirFunction {
+            name: f.name.clone(),
+            params: f
+                .params
+                .iter()
+                .map(|p| HirParam {
+                    name: p.name.clone(),
+                    ty: p.ty.clone(),
+                })
+                .collect(),
+            return_type: f.return_type.clone(),
+            intent: f.intent.clone(),
+            contract: HirContract {
+                requires: f
+                    .contract
+                    .as_ref()
+                    .map(|c| c.requires.clone())
+                    .unwrap_or_default(),
+                checks: f
+                    .contract
+                    .as_ref()
+                    .map(|c| c.checks.clone())
+                    .unwrap_or_default(),
+                ensures: f
+                    .contract
+                    .as_ref()
+                    .map(|c| c.ensures.clone())
+                    .unwrap_or_default(),
+            },
+            body: f.impl_body.clone(),
+            has_effects: f.has_effects,
+            has_context: f.has_context,
+            has_idempotency: f.has_idempotency,
         });
     }
     for s in &ast.services {

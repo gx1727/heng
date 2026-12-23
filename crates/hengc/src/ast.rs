@@ -11,7 +11,24 @@ pub struct ProgramAst {
     pub schemas: Vec<SchemaDecl>,
     pub states: Vec<StateDecl>,
     pub rules: Vec<RuleDecl>,
+    pub functions: Vec<FunctionDecl>,
     pub services: Vec<ServiceDecl>,
+}
+
+/// `function` 声明：纯计算单元（无副作用、不得调用 rule）。
+#[derive(Debug, Clone)]
+pub struct FunctionDecl {
+    pub name: String,
+    pub line: usize,
+    pub params: Vec<Param>,
+    pub return_type: Option<String>,
+    pub intent: Option<String>,
+    pub contract: Option<ContractDecl>,
+    pub impl_body: Vec<crate::expr::Stmt>,
+    /// 是否（非法地）声明了 `effects` / `context` / `idempotency` 块（E703 用）。
+    pub has_effects: bool,
+    pub has_context: bool,
+    pub has_idempotency: bool,
 }
 
 /// `service` 声明：把 rule 暴露成 HTTP 路由（只做声明，不写业务逻辑）。
