@@ -16,6 +16,7 @@ pub mod lsp;
 pub mod parser;
 pub mod project;
 pub mod runtime;
+pub mod runtime_http;
 pub mod spectest;
 pub mod template;
 pub mod types;

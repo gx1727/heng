@@ -1478,6 +1478,9 @@ pub const RUNTIME_SQLITE_SOURCE: &str = include_str!("runtime_sqlite.rs");
 /// PostgreSQL 后端源码（仅 `--db postgres` 模式复制进生成项目）。
 pub const RUNTIME_PG_SOURCE: &str = include_str!("runtime_pg.rs");
 
+/// HTTP/JSON 运行时源码（自包含 std 模块，复制进生成项目）。
+pub const HTTP_SOURCE: &str = include_str!("runtime_http.rs");
+
 /// 类型的默认��（用于演示入口的播种）。
 fn default_value(hir: &HirProgram, ty: &str) -> String {
     let base = match ty.find('<') {
