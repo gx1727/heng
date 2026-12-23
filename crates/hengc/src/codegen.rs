@@ -1686,6 +1686,11 @@ enum BindSource {
 
 /// 生成 HTTP 服务层代码（路由表 + 每条路由的处理器 + `Dispatch` 实现）。
 pub fn generate_service(hir: &HirProgram) -> String {
+    generate_service_with_hooks(hir, false)
+}
+
+/// 同上，但 `has_middleware` 为真时在匹配到路由后调用用户钩子 `crate::hooks::before_request`。
+pub fn generate_service_with_hooks(hir: &HirProgram, has_middleware: bool) -> String {
     let mut out = String::new();
     if hir.services.is_empty() {
         return out;
@@ -1757,6 +1762,12 @@ pub fn generate_service(hir: &HirProgram) -> String {
                 }
             }
             let _ = writeln!(out, "        if {} {{", cond);
+            if has_middleware {
+                // 钩子：匹配到路由后、进入 rule 之前，可直接应答（如鉴权失败）。
+                out.push_str(
+                    "            if let Some(resp) = crate::hooks::before_request(req) { return resp; }\n",
+                );
+            }
             let _ = writeln!(
                 out,
                 "            return handle_{}({});",

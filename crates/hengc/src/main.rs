@@ -392,15 +392,21 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     mode
                 ));
             }
-            let (package_name, entry, custom_main) = match project {
+            let (package_name, entry, custom_main, middleware) = match project {
                 Some(p) => {
                     let custom = p.root.join("custom_main.rs");
                     let custom = if custom.is_file() { Some(custom) } else { None };
-                    (p.name.clone(), p.entry, custom)
+                    (
+                        p.name.clone(),
+                        p.entry,
+                        custom,
+                        p.service.middleware.clone(),
+                    )
                 }
                 None => (
                     "heng_app".to_string(),
                     hengc::project::EntryMode::Demo,
+                    None,
                     None,
                 ),
             };
@@ -411,6 +417,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 &package_name,
                 entry,
                 custom_main.as_deref(),
+                middleware.as_deref(),
             )
         }
         other => Err(format!(
@@ -751,15 +758,19 @@ fn project_cargo_toml(name: &str, db_mode: &str) -> String {
 }
 
 /// 包名 → Rust crate 名（`-` 换成 `_`）。
-fn crate_name_of(name: &str) -> String {
+fn lib_name_of(name: &str) -> String {
     name.replace('-', "_")
 }
 
 /// 生成项目的 `src/lib.rs`（供集成测试 `use heng_app::app::*`）。
-fn project_lib_rs(db_mode: &str) -> String {
-    let mut out = String::from(
-        "#![allow(dead_code, unused_variables, unused_mut)]\n\npub mod app;\npub mod runtime;\npub mod runtime_http;\n",
-    );
+fn project_lib_rs(db_mode: &str, has_hooks: bool, lib_name: &str) -> String {
+    let mut out = String::from("#![allow(dead_code, unused_variables, unused_mut)]\n\n");
+    // 让 crate 内部也能用包名引用自己（钩子文件里写 `use <包名>::runtime_http::...`）。
+    out.push_str(&format!("extern crate self as {};\n", lib_name));
+    out.push_str("\npub mod app;\npub mod runtime;\npub mod runtime_http;\n");
+    if has_hooks {
+        out.push_str("pub mod hooks;\n");
+    }
     if db_mode == "sqlite" {
         out.push_str("pub mod runtime_sqlite;\n");
     }
@@ -772,25 +783,25 @@ fn project_lib_rs(db_mode: &str) -> String {
 /// 生成项目的 `src/main.rs`。
 ///
 /// `entry = "auto"` 且工程里有 `service` 块时启动 HTTP 服务；否则走演示入口。
-fn project_main_rs(crate_name: &str, db_mode: &str, serve: bool) -> String {
+fn project_main_rs(lib_name: &str, db_mode: &str, serve: bool) -> String {
     if !serve {
         return format!(
             "#![allow(dead_code, unused_variables, unused_mut)]\n\nuse {lib}::app;\n\nfn main() {{\n    app::print_api();\n    app::run_demo();\n}}\n",
-            lib = crate_name
+            lib = lib_name
         );
     }
     let backend = match db_mode {
         "sqlite" => format!(
             "std::sync::Arc::new(std::sync::Mutex::new({lib}::runtime_sqlite::SqliteBackend::new(&std::env::var(\"HENG_DB_PATH\").unwrap_or_else(|_| \"heng.db\".to_string()), {lib}::app::schema()).unwrap())) as std::sync::Arc<std::sync::Mutex<dyn {lib}::runtime::Backend>>",
-            lib = crate_name
+            lib = lib_name
         ),
         "postgres" => format!(
             "std::sync::Arc::new(std::sync::Mutex::new({lib}::runtime_pg::PgBackend::new(&std::env::var(\"HENG_PG_URL\").unwrap_or_else(|_| \"host=localhost port=55432 user=postgres password=heng dbname=heng\".to_string()), {lib}::app::schema()).unwrap())) as std::sync::Arc<std::sync::Mutex<dyn {lib}::runtime::Backend>>",
-            lib = crate_name
+            lib = lib_name
         ),
         _ => format!(
             "std::sync::Arc::new(std::sync::Mutex::new({lib}::runtime::MemoryBackend::new({lib}::app::schema()))) as std::sync::Arc<std::sync::Mutex<dyn {lib}::runtime::Backend>>",
-            lib = crate_name
+            lib = lib_name
         ),
     };
     // 内存后端没有既有数据，播种一行默认数据，服务开箱可用；
@@ -802,7 +813,7 @@ fn project_main_rs(crate_name: &str, db_mode: &str, serve: bool) -> String {
     };
     format!(
         "#![allow(dead_code, unused_variables, unused_mut)]\n\nuse {lib}::app;\nuse {lib}::runtime_http;\n\nfn main() {{\n    let host = std::env::var(\"HENG_HOST\").unwrap_or_else(|_| \"127.0.0.1\".to_string());\n    let port: u16 = std::env::var(\"HENG_PORT\").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);\n    let backend = {backend};\n    let mut application = app::App::new(backend);\n    {seed}\n    let listener = runtime_http::bind(&host, port).expect(\"绑定端口失败\");\n    println!(\"listening on {{}}\", listener.local_addr().map(|a| a.to_string()).unwrap_or_default());\n    runtime_http::serve_listener(application, listener).expect(\"服务启动失败\");\n}}\n",
-        lib = crate_name,
+        lib = lib_name,
         backend = backend,
         seed = seed
     )
@@ -816,6 +827,7 @@ fn run_build(
     package_name: &str,
     entry: hengc::project::EntryMode,
     custom_main: Option<&Path>,
+    middleware: Option<&Path>,
 ) -> Result<ExitCode, String> {
     let programs = load_programs(paths)?;
     let mut hir = hengc::hir::HirProgram::default();
@@ -835,7 +847,7 @@ fn run_build(
     let schema_desc = hengc::codegen::generate_schema_desc(&hir);
     let demo_entry = hengc::codegen::generate_entry(&hir, db_mode);
     let seed = hengc::codegen::generate_seed(&hir);
-    let service = hengc::codegen::generate_service(&hir);
+    let service = hengc::codegen::generate_service_with_hooks(&hir, middleware.is_some());
 
     // `service` 声明有错时不生成代码：否则会生成编译不过的 Rust，报错难懂。
     let service_diags = hengc::checks::service::check_service(&hir);
@@ -893,9 +905,18 @@ fn run_build(
         ),
     )
     .map_err(|e| e.to_string())?;
-    std::fs::write(out_dir.join("src/lib.rs"), project_lib_rs(db_mode))
-        .map_err(|e| e.to_string())?;
-    let crate_name = crate_name_of(package_name);
+    let lib_name = lib_name_of(package_name);
+    std::fs::write(
+        out_dir.join("src/lib.rs"),
+        project_lib_rs(db_mode, middleware.is_some(), &lib_name),
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(hooks) = middleware {
+        // 钩子是用户手写的 Rust（逃生舱）：原样复制进生成项目。
+        let text = std::fs::read_to_string(hooks)
+            .map_err(|e| format!("读取 {} 失败: {}", hooks.display(), e))?;
+        std::fs::write(out_dir.join("src/hooks.rs"), text).map_err(|e| e.to_string())?;
+    }
     let has_service = !hir.services.is_empty();
     let serve = match entry {
         hengc::project::EntryMode::Auto => has_service,
@@ -912,7 +933,7 @@ fn run_build(
     } else {
         std::fs::write(
             out_dir.join("src/main.rs"),
-            project_main_rs(&crate_name, db_mode, serve),
+            project_main_rs(&lib_name, db_mode, serve),
         )
         .map_err(|e| e.to_string())?;
     }
@@ -925,9 +946,7 @@ fn run_build(
     }
     println!(
         "构建完成: {}",
-        out_dir
-            .join(format!("target/debug/{}", crate_name))
-            .display()
+        out_dir.join(format!("target/debug/{}", lib_name)).display()
     );
     Ok(ExitCode::from(0))
 }
