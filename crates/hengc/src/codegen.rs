@@ -645,7 +645,9 @@ pub fn gen_expr(ctx: &CodegenCtx, expr: &Expr) -> String {
         }
         Expr::Block { stmts } => format!("{{ {} }}", gen_block(ctx, stmts, 2)),
         Expr::Or { expr, handler } => gen_or(ctx, expr, handler),
-        Expr::Range { .. } => unimplemented!("codegen for Expr::Range 在 Task 4 实现"),
+        Expr::Range { start, end } => {
+            format!("{}..{}", gen_expr(ctx, start), gen_expr(ctx, end))
+        }
     }
 }
 
@@ -703,13 +705,13 @@ pub fn gen_stmt(ctx: &CodegenCtx, stmt: &Stmt, indent: usize) -> String {
     match stmt {
         Stmt::Let { name, ty, init, .. } => match ty {
             Some(t) => format!(
-                "{}let {}: {} = {};\n",
+                "{}let mut {}: {} = {};\n",
                 pad,
                 name,
                 rust_type_name(ctx.hir, t),
                 gen_expr(ctx, init)
             ),
-            None => format!("{}let {} = {};\n", pad, name, gen_expr(ctx, init)),
+            None => format!("{}let mut {} = {};\n", pad, name, gen_expr(ctx, init)),
         },
         Stmt::Expr { expr, .. } => {
             // db 调用的 Result 若被直接丢弃，错误会被静默吞掉——显式提示。
@@ -743,7 +745,25 @@ pub fn gen_stmt(ctx: &CodegenCtx, stmt: &Stmt, indent: usize) -> String {
             on_abort_param.as_deref(),
             indent,
         ),
-        _ => unimplemented!("codegen for 循环/赋值语句在 Task 4 实现"),
+        Stmt::While { cond, body, .. } => {
+            let mut out = format!("{}while {} {{\n", pad, gen_expr(ctx, cond));
+            out.push_str(&gen_block(ctx, body, indent + 1));
+            out.push_str(&format!("{}}}\n", pad));
+            out
+        }
+        Stmt::For {
+            var, iter, body, ..
+        } => {
+            let mut out = format!("{}for {} in {} {{\n", pad, var, gen_expr(ctx, iter));
+            out.push_str(&gen_block(ctx, body, indent + 1));
+            out.push_str(&format!("{}}}\n", pad));
+            out
+        }
+        Stmt::Break { .. } => format!("{}break;\n", pad),
+        Stmt::Continue { .. } => format!("{}continue;\n", pad),
+        Stmt::Assign { name, value, .. } => {
+            format!("{}{} = {};\n", pad, name, gen_expr(ctx, value))
+        }
     }
 }
 
@@ -2481,7 +2501,77 @@ mod tests {
             line: 1,
         };
         let out = gen_stmt(&ctx, &s, 1);
-        assert!(out.contains("let next_qty: StockQty = 0;"), "{}", out);
+        assert!(out.contains("let mut next_qty: StockQty = 0;"), "{}", out);
+    }
+
+    fn ctx_of(hir: &crate::hir::HirProgram) -> CodegenCtx<'_> {
+        CodegenCtx {
+            hir,
+            rule_name: "R".to_string(),
+            param_types: std::collections::HashMap::new(),
+            error_type: String::new(),
+            option_bindings: std::collections::HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn gen_stmt_renders_while_and_assign() {
+        let hir =
+            build_hir(&Parser::new(Lexer::new("type Int_ = Int;").tokenize()).parse_program());
+        let ctx = ctx_of(&hir);
+        let s = Stmt::While {
+            cond: Expr::Binary {
+                op: crate::expr::BinOp::Lt,
+                lhs: Box::new(Expr::Ident("i".into())),
+                rhs: Box::new(Expr::Ident("n".into())),
+            },
+            body: vec![Stmt::Assign {
+                name: "i".into(),
+                value: Expr::Binary {
+                    op: crate::expr::BinOp::Add,
+                    lhs: Box::new(Expr::Ident("i".into())),
+                    rhs: Box::new(Expr::IntLiteral(1)),
+                },
+                line: 1,
+            }],
+            line: 1,
+        };
+        let out = gen_stmt(&ctx, &s, 1);
+        assert!(out.contains("while i < n {"), "{}", out);
+        assert!(out.contains("i = i + 1;"), "{}", out);
+    }
+
+    #[test]
+    fn gen_stmt_renders_for_range() {
+        let hir = build_hir(&Parser::new(Lexer::new("type Q = Int;").tokenize()).parse_program());
+        let ctx = ctx_of(&hir);
+        let s = Stmt::For {
+            var: "i".into(),
+            iter: Expr::Range {
+                start: Box::new(Expr::IntLiteral(0)),
+                end: Box::new(Expr::IntLiteral(3)),
+            },
+            body: vec![Stmt::Assign {
+                name: "acc".into(),
+                value: Expr::Binary {
+                    op: crate::expr::BinOp::Add,
+                    lhs: Box::new(Expr::Ident("acc".into())),
+                    rhs: Box::new(Expr::Ident("i".into())),
+                },
+                line: 2,
+            }],
+            line: 2,
+        };
+        let out = gen_stmt(&ctx, &s, 1);
+        assert!(out.contains("for i in 0..3 {"), "{}", out);
+    }
+
+    #[test]
+    fn gen_stmt_renders_break_and_continue() {
+        let hir = build_hir(&Parser::new(Lexer::new("type Q = Int;").tokenize()).parse_program());
+        let ctx = ctx_of(&hir);
+        assert!(gen_stmt(&ctx, &Stmt::Break { line: 1 }, 1).contains("break;"));
+        assert!(gen_stmt(&ctx, &Stmt::Continue { line: 1 }, 1).contains("continue;"));
     }
 
     #[test]
