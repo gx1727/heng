@@ -314,3 +314,30 @@ B 阶段完成后**立即进入 A 阶段**（语言能力：`function` / `import
 2. **是否现在就发布 crates.io**：本阶段只做 `cargo publish --dry-run` 验证，还是允许真发 v0.1.0？
 3. **服务是否需要鉴权占位**：本阶段完全不做鉴权（即便只是「预留 middleware 钩子」）可以吗？
 4. **A 阶段（语言能力）在 B 之后立刻开始，还是先让 B 稳定一段时间**（例如先发一版、收集反馈）？
+
+---
+
+## 10. 实施结果（2026-12-23）
+
+B 阶段已落地，8 个任务全部完成（计划：`docs/superpowers/plans/2026-12-23-service-and-project-model.md`）。
+
+**交付**：
+
+- `heng.toml` 工程模型（`project.rs`）：`[project]` / `[service]` / `[sources]`，手写迷你 TOML 解析器，零新增依赖；所有子命令支持 `--project`，并自动发现当前目录的 `heng.toml`；`hengc new project` 生成骨架。配置错误 → `E601`。
+- `service` 块前端（AST → parser → HIR）与静态检查 `E602`–`E610` / `W110`，在 `hengc check` 的**合并 HIR** 通道上运行。
+- 零依赖 HTTP/JSON 运行时 `runtime_http.rs`（自包含 std 模块，`include_str!` 复制进生成项目）。
+- codegen 生成路由表 + per-route 处理器（参数绑定与类型转换、错误映射、契约违约的 panic 分类），`hengc build` 产出的程序默认启动 HTTP 服务。
+- `entry` 三态：`auto`（有 service 就起服务）/ `demo`（演示入口）/ `custom`（用户 `custom_main.rs`）。
+- middleware 钩子预留（`[service] middleware = "src/hooks.rs"`）。
+- dogfood：`demo/orders/` 订单服务 + `crates/hengc/tests/service_e2e.rs`（12 个场景的真实 HTTP 断言）+ `demo/run.sh` 第 11 步。
+- 发布准备：`CHANGELOG.md`、crate 级 README、`cargo publish --dry-run` 通过（**未真发**）。
+
+**与设计的偏差**（均记录在执行台账）：
+
+1. 参数绑定改为**显式**（取消隐式推断）：路径占位符是 `path` 绑定的语法糖；未绑定 → `E603`。
+2. `Id<T>` 在 JSON 中序列化为 **string**（用户拍板）；请求侧同样接受 string。
+3. 状态码集合收紧为 200 / 201 / 204 / 4xx / 5xx。
+4. HTTP 边界额外校验**精炼类型取值域**，违反返回 422。
+5. 运行时后端句柄由 `Rc<RefCell<dyn Backend>>` 改为 `Arc<Mutex<dyn Backend>>`（`Backend: Send`），使服务可按连接并发。
+
+**已知限制**（写进 CHANGELOG 与手册）：失败路径的 `ensures` 暂不检查（失败路径早退，断言点不可达）；HTTP 服务无 TLS / 限流 / 追踪；一次一个 service 块；LSP 暂不报 service 诊断。
