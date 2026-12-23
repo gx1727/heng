@@ -217,3 +217,25 @@ pub fn check_module_files(files: &[std::path::PathBuf]) -> Vec<Diagnostic>;
 - 诊断码 `E801`–`E805` + `W120`。
 
 **需要你拍板的（若不回复按上面执行）**：是否接受「**直接强制**：从这一版起多文件项目必须 `pub` + `import`（`demo/orders` 与既有测试由我同步升级），不提供"旧项目兼容开关"」。
+
+---
+
+## 7. 实施结果（2026-12-23）
+
+A 阶段第二刀已落地，4 个任务完成（计划：`docs/superpowers/plans/2026-12-23-language-modules-and-visibility.md`）。
+
+**交付**：
+
+- `pub` 前缀与 `import` 语句（AST / parser）：`ProgramAst.imports`、6 个声明节点的 `is_pub`。
+- `checks/modules.rs`：模块表（文件 stem）+ 引用收集（类型文本、`Id<Entity>`、路径首段、单段调用名、`db.<Entity>` 与 context/effects 实体、service 路由的 rule 与绑定类型、`let x: T` 注解）+ 可见性判定，产出 `E801`–`E805` / `W120`。
+- `hengc check` 与 `hengc build` 闸门都接入；`ALL_CODES` 30 → 36；`docs/design/spec-v0.1.md` 诊断表同步。
+- `demo/orders` 升级：`models.heng` 全量 `pub`，`rules.heng` 加 `import models;` + `pub rule`，`service.heng` 加 `import models;` / `import rules;`。
+- 文档：`guide.md` 新增「3.8 模块与可见性」、诊断码表 +6；README（中英）与 CHANGELOG（Breaking 小节）同步。
+
+**与设计的偏差**（记录在执行台账）：
+
+1. **移除快速路径**：设计里写的「无 `pub`/`import` 就返回空」与「直接强制」矛盾——没有模块语法的多文件项目会被静默放行。现在无条件检查；单文件本地声明仍然零诊断。
+2. `E802` 文案带上声明种类与声明行号（`名字 'Qty'（type，声明于模块 'models' 第 3 行）没有 pub…`）。
+3. `demo/orders` 的升级在 Task 2 内完成（而不是 Task 3）；Task 3 收敛为 CLI 回归用例。
+
+**已知限制**：契约文本（`requires` / `ensures` / `checks`）里的名字不纳入模块可见性检查；不支持 `as` 别名 / 限定访问 / 选择性导入 / 嵌套 `mod`；模块名 = 文件名 stem（不同目录同名会撞 `E805`）。

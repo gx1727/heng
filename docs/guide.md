@@ -321,6 +321,50 @@ function ApplyDiscount(qty: Qty, price: Int): Result<Int, DiscountError> {
 > 命名约定：大写开头是类型/枚举路径（`ReservationStatus.Reserved` → Rust `ReservationStatus::Reserved`），
 > 小写开头是局部变量（`sku.available_qty` 是字段访问）。
 
+### 3.8 模块与可见性（`pub` / `import`）
+
+一个 `.heng` 文件 = 一个模块，模块名是文件名去扩展名（`src/models.heng` → `models`）。
+
+```heng
+// models.heng
+pub type SkuId = Id<Sku>;
+pub enum OrderError { OutOfStock; NotFound; }
+pub state OrderStatus { Draft; Placed; transitions { Draft -> Placed; } }
+pub schema { Sku { id: SkuId; available_qty: Int; } }
+
+// rules.heng
+import models;
+
+pub rule PlaceOrder(order_id: SkuId): Result<OrderStatus, OrderError> { ... }
+
+// service.heng
+import models;
+import rules;
+
+service Orders { route POST /orders/{order_id} -> PlaceOrder { ... } }
+```
+
+规则：
+
+| 情况 | 结果 |
+|---|---|
+| 在本模块里用自己声明的名字 | 合法（不需要 `pub`） |
+| 跨模块用别模块的名字 | 该声明必须 `pub`，且本文件必须 `import` 那个模块 |
+| 引用了别模块没 `pub` 的声明 | `E802_PRIVATE_ACCESS` |
+| 引用了别模块 `pub` 的声明但没 `import` | `E803_MISSING_IMPORT` |
+| 导入了两个导出同名名字的模块，或与本地声明同名 | `E804_IMPORT_CONFLICT` |
+| `import` 的模块不存在 | `E801_UNKNOWN_MODULE` |
+| 两个文件 stem 同名，或同一模块 import 两次 | `E805_DUPLICATE_MODULE` |
+| 导入了没用到的模块 | `W120_UNUSED_IMPORT`（warn） |
+
+约定：
+
+- `pub` 可加在 `type` / `schema`（导出块内全部实体）/ `state` / `enum` / `rule` / `function` 前；`service` 块不加（它只是声明路由）。
+- `import <模块>;` 只支持未限定形式（不支持 `as` 别名 / `selective import` / 嵌套 `mod`）。
+- 模块名 = 文件名 stem：不同目录的同名文件会撞 `E805`，改名即可。
+- 检查**无条件强制**：多文件项目里跨文件引用一律要 `pub` + `import`。
+- 契约文本（`requires` / `ensures` / `checks`）里的名字不纳入模块可见性检查（已知限制）。
+
 ---
 
 ## 4. 契约怎么写
@@ -578,6 +622,12 @@ hengc spec test --fill /tmp/out/tests --out /tmp/out myproj/*.heng
 | `E702_FUNCTION_CALLS_RULE` | ERROR | `function` 调用了 rule | 反向依赖或把逻辑提成 function |
 | `E703_FUNCTION_HAS_EFFECTS` | ERROR | `function` 写了 `effects` / `context` / `idempotency` 或 `contract.checks` | 删掉这些块，改用 `requires`/`ensures` |
 | `E704_LOOP_CONTROL_OUTSIDE_LOOP` | ERROR | `break` / `continue` 在循环外 | 移到 `while` / `for` 内 |
+| `E801_UNKNOWN_MODULE` | ERROR | `import <模块>;` 找不到同名文件 | 改正模块名或加入 `[sources].files` |
+| `E802_PRIVATE_ACCESS` | ERROR | 引用了别模块里没有 `pub` 的声明 | 给声明加 `pub`，或留在本模块内 |
+| `E803_MISSING_IMPORT` | ERROR | 引用别模块导出的名字但没 `import` | 顶部补 `import <模块>;` |
+| `E804_IMPORT_CONFLICT` | ERROR | 两个被导入模块导出同名名字 / 与本地声明同名 | 只导一个或改名 |
+| `E805_DUPLICATE_MODULE` | ERROR | 两个文件 stem 同名 / 同一模块 import 两次 | 改名文件 / 删重复 import |
+| `W120_UNUSED_IMPORT` | WARN | 导入了模块但没用到它的导出名 | 删掉该 import |
 
 **检查时机分层**（哪些是编译期、哪些是运行时）：
 
@@ -655,7 +705,7 @@ A：因为工程里有 `service` 块时，`entry = "auto"` 会生成 HTTP 服务
 - `for` 只覆盖「整型区间」与 `List<T>` 值，不做类型推断（迭代不可迭代的值由 Rust 编译器报错）。
 - `function` 的 `ensures` 只覆盖正常返回路径（早退的 `return` 不检查，与 rule 一致）。
 - 没有用户自定义泛型函数 / trait（只有内置泛型构造器 `Option`/`Result`/`List`/`Map`/`Id`）。
-- 没有模块 `import`（单文件或同批文件共用一套声明）。
+- 模块只支持未限定 `import <模块>;`：没有 `as` 别名、限定访问（`m.Sku`）、选择性导入与嵌套 `mod`；模块名 = 文件名 stem。
 - 精炼类型在生成代码里是 `i64` 别名（`Quantity` 与 `StockQty` 在类型层不区分）；领域 ID 是真正的 newtype。
 - `transition(...)` 的目标状态请写**限定名**（`State.Variant`）——契约标记按 `State.Variant` 匹配。
 

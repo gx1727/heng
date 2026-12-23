@@ -4,7 +4,13 @@
 
 ## [Unreleased]
 
+### Breaking
+
+- 多文件项目现在要求 **`pub` + `import`**：跨模块引用别模块的声明必须给它加 `pub`，并在引用方文件顶部写 `import <模块>;`（模块名 = 文件名 stem）。`demo/orders` 已升级。
+
 ### Added
+
+- **模块与可见性**：`pub` 前缀导出 `type` / `schema`（整块实体）/ `state` / `enum` / `rule` / `function`；`import <模块>;` 引入该模块的导出名。新诊断 `E801_UNKNOWN_MODULE`、`E802_PRIVATE_ACCESS`、`E803_MISSING_IMPORT`、`E804_IMPORT_CONFLICT`、`E805_DUPLICATE_MODULE`、`W120_UNUSED_IMPORT`；`hengc check` 与 `hengc build` 闸门都会报。
 
 - **`function` 声明**：与 `rule` 并列的顶层声明，纯计算单元；可被 rule 与其它 function 调用；`contract` 支持 `requires` / `ensures`（`ensures` 里 `result` 就是返回值）。
 - **纯度护栏**：`E701_IMPURE_FUNCTION`（`function` 里出现 `db.*` / `outbox` / `transaction`）、`E702_FUNCTION_CALLS_RULE`（`function` 调 rule）、`E703_FUNCTION_HAS_EFFECTS`（`function` 写 `effects` / `context` / `idempotency` 或 `contract.checks`）。

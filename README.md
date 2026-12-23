@@ -35,6 +35,7 @@ AI 写代码的瓶颈，已经从「能不能写出来」变成「写出来的�
 - **工程模型**：`heng.toml` 项目清单（名字 / 存储后端 / 入口形态 / 服务配置 / 源文件清单）；所有子命令支持 `--project`，也能自动发现当前目录的 `heng.toml`；`hengc new project` 生成骨架。
 - **声明式 HTTP 服务**：`.heng` 里的 `service` 块把 rule 暴露成 HTTP 路由（方法 / 路径模板 / 显式参数绑定 / 错误变体 → 状态码映射）；路由与 rule、参数与类型、错误映射的一致性在**编译期**校验（`E602`–`E610`）；`hengc build` 出来的程序默认启动 HTTP 服务，零外部依赖。
 - **`function` 与循环**：纯计算单元 `function`（可被 rule 调用、自带宽 `requires` / `ensures`；`db.*` / `transaction` / 调 rule 在编译期被 `E701`–`E703` 拦下）；语句层有 `while` / `for`（整型区间与 `List<T>`）/ `break` / `continue` 与赋值 `x = e`，局部绑定一律可变。
+- **模块与可见性**：一个 `.heng` 文件 = 一个模块（模块名 = 文件名 stem）；`pub` 导出顶层声明，`import <模块>;` 声明依赖；跨模块引用私有或漏 import 在编译期被 `E801`–`E805` / `W120` 拦下。
 
 尚未落地的能力见 [状态与路线图](#状态与路线图)。
 
@@ -216,6 +217,7 @@ rule ReserveStock(
 | M4 体验 | 增量校验（二进制缓存）、双视图、变更影响、LSP（含项目索引） | 已完成 |
 | M5 业务落地 | `heng.toml` 工程模型、声明式 `service` 块、零依赖 HTTP 服务、订单服务示例 | 已完成 |
 | M6 语言能力（第一刀） | `function`（纯计算 + 纯度护栏 `E701`–`E703`）、`while` / `for` / `break` / `continue` / 赋值 / 区间、`let mut` 生成 | 已完成 |
+| M6 语言能力（第二刀） | 模块与可见性：文件=模块、`pub` 导出、`import` 依赖、`E801`–`E805` / `W120` | 已完成 |
 
 设计上尚未在当前原型落地的能力：`function` 声明、模块 `import`、循环 / 闭包表达式、用户自定义泛型与 trait 等；以 [设计总纲](docs/design/overview.md) 与 [v0.1 规范草案](docs/design/spec-v0.1.md) 为准。
 
