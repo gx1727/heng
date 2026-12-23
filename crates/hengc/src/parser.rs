@@ -294,7 +294,8 @@ impl Parser {
     }
 
     fn parse_type_kind(&mut self) -> Option<TypeKind> {
-        let (base, _) = self.expect_ident()?;
+        // 支持限定名：`Id<m.Sku>`、`type X = m.Qty;`。
+        let base = self.read_qualified_ident()?;
         match base.as_str() {
             "Int" => {
                 let args = self.parse_named_args();
@@ -320,7 +321,7 @@ impl Parser {
                 if matches!(self.peek().kind, TokenKind::Lt) {
                     self.bump();
                 }
-                let (entity, _) = self.expect_ident()?;
+                let entity = self.read_qualified_ident()?;
                 if matches!(self.peek().kind, TokenKind::Gt) {
                     self.bump();
                 }

@@ -91,6 +91,14 @@ pub struct ParamFact {
 
 /// 从 AST 抽出事实。
 pub fn facts_of(ast: &ProgramAst) -> ProgramFacts {
+    let mut facts = facts_of_raw(ast);
+    let qualifiers = crate::normalize::qualifiers_of(ast);
+    crate::normalize::normalize_facts(&mut facts, &qualifiers);
+    facts
+}
+
+/// 未经归一化的事实抽取（内部用；对外请用 `facts_of`）。
+fn facts_of_raw(ast: &ProgramAst) -> ProgramFacts {
     ProgramFacts {
         types: ast
             .types

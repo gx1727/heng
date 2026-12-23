@@ -326,6 +326,9 @@ pub fn build_hir(ast: &ProgramAst) -> HirProgram {
                 .collect(),
         });
     }
+    // 归一化：HIR 之后只看裸名（限定前缀在 AST 层由 modules 检查消费）。
+    let qualifiers = crate::normalize::qualifiers_of(ast);
+    crate::normalize::normalize_hir(&mut program, &qualifiers);
     program
 }
 

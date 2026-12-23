@@ -13,6 +13,7 @@ pub mod facts;
 pub mod hir;
 pub mod lexer;
 pub mod lsp;
+pub mod normalize;
 pub mod parser;
 pub mod project;
 pub mod runtime;

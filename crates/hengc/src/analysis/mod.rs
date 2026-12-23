@@ -57,12 +57,15 @@ pub fn rule_param_intervals(rule: &RuleDecl, ast: &ProgramAst) -> HashMap<String
 
 /// 解析一个类型名对应的取值区间；非数值类型返回 `None`。
 pub fn type_interval(ty: &str, ast: &ProgramAst) -> Option<Interval> {
-    let mut current = ty.to_string();
+    let qualifiers = crate::normalize::qualifiers_of(ast);
+    let mut current = crate::normalize::strip_type_qualifiers(ty, &qualifiers);
     // 跟随别名链（步数上限防止自引用）。
     for _ in 0..16 {
         let decl = ast.types.iter().find(|t| t.name == current)?;
         match &decl.kind {
-            TypeKind::Alias { target } => current = target.clone(),
+            TypeKind::Alias { target } => {
+                current = crate::normalize::strip_type_qualifiers(target, &qualifiers)
+            }
             TypeKind::Int { min, max } => {
                 return Some(Interval {
                     min: *min,
