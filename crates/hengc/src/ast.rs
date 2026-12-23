@@ -41,7 +41,7 @@ pub struct RouteDecl {
 }
 
 /// 参数来源。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BindingSource {
     /// 路径占位符。
     Path,

@@ -188,3 +188,13 @@ rule ReserveStock(
 |`E503_UNDECLARED_NAME`|`ERROR`|引用了未声明的类型、schema 实体或 `Id<T>` 的实体|补齐 `type` / `schema` 声明|
 |`**E301_UNSAFE_TRANSACTION_EXIT**`|`ERROR`|`transaction` 块内直接 `return`，或缺少 `on_abort` 回滚出口|改用 `raise` 触发事务回滚并补齐 `on_abort`|
 |`**E601_PROJECT_INVALID**`|`ERROR`|`heng.toml` 工程清单有未知配置项 / 配置段、缺少必填项，或源文件不存在|按工程清单格式修正 `heng.toml`|
+|`**E602_INVALID_ROUTE**`|`ERROR`|路由的 HTTP 方法不在 GET / POST / PUT / PATCH / DELETE 内，或路径模板不合法|改正方法名与路径模板|
+|`**E603_PARAM_BINDING_INVALID**`|`ERROR`|rule 参数没有绑定来源、被绑定到多个来源、绑定了不存在的参数，或绑定类型与 rule 声明不一致|补齐 / 修正 `path` `query` `body` 绑定声明|
+|`**E604_UNKNOWN_RULE**`|`ERROR`|路由引用了不存在的 rule|改正 rule 名或补齐该 rule|
+|`**E605_DUPLICATE_ROUTE**`|`ERROR`|同一 service 内出现重复的「方法 + 路径」|删掉重复路由或改路径|
+|`**E606_RULE_ROUTED_TWICE**`|`ERROR`|同一条 rule 被多条路由引用|合并为一条路由，或拆成两条 rule|
+|`**E607_ERROR_VARIANT_UNMAPPED**`|`ERROR`|rule 的错误枚举有变体没有状态码映射，或映射指向了不存在的变体|补齐 `error <变体> -> <状态码>;`|
+|`**E608_INVALID_STATUS**`|`ERROR`|错误映射的状态码不在 200 / 201 / 204 / 4xx / 5xx 内|改成合法状态码|
+|`**E609_ERROR_MAPPING_ON_NON_RESULT**`|`ERROR`|rule 不是 `Result` 返回，却声明了错误状态码映射|删掉错误映射，或让 rule 返回 `Result`|
+|`**E610_PARAM_TYPE_NOT_BINDABLE**`|`ERROR`|rule 参数类型无法从 HTTP 输入绑定（仅支持标量 / `Id<T>` / 枚举 / `Option<上述>`）|换用可绑定的类型，或自行在 `impl` 里解析复杂入参|
+|`**W110_SERVICE_ENTRY_IS_DEMO**`|`WARN`|工程里有 `service` 块，但入口模式是 `demo`，HTTP 服务不会启动|把 `heng.toml` 的 `entry` 改成 `auto` 或 `custom`|

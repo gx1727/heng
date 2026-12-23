@@ -5,6 +5,7 @@ pub mod effects;
 pub mod extract;
 pub mod idempotency;
 pub mod requires_class;
+pub mod service;
 pub mod state;
 pub mod transaction;
 

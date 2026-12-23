@@ -80,9 +80,19 @@ pub mod codes {
     pub const E502_REFINEMENT_VIOLATION: &str = "E502_REFINEMENT_VIOLATION";
     pub const E503_UNDECLARED_NAME: &str = "E503_UNDECLARED_NAME";
     pub const E601_PROJECT_INVALID: &str = "E601_PROJECT_INVALID";
+    pub const E602_INVALID_ROUTE: &str = "E602_INVALID_ROUTE";
+    pub const E603_PARAM_BINDING_INVALID: &str = "E603_PARAM_BINDING_INVALID";
+    pub const E604_UNKNOWN_RULE: &str = "E604_UNKNOWN_RULE";
+    pub const E605_DUPLICATE_ROUTE: &str = "E605_DUPLICATE_ROUTE";
+    pub const E606_RULE_ROUTED_TWICE: &str = "E606_RULE_ROUTED_TWICE";
+    pub const E607_ERROR_VARIANT_UNMAPPED: &str = "E607_ERROR_VARIANT_UNMAPPED";
+    pub const E608_INVALID_STATUS: &str = "E608_INVALID_STATUS";
+    pub const E609_ERROR_MAPPING_ON_NON_RESULT: &str = "E609_ERROR_MAPPING_ON_NON_RESULT";
+    pub const E610_PARAM_TYPE_NOT_BINDABLE: &str = "E610_PARAM_TYPE_NOT_BINDABLE";
+    pub const W110_SERVICE_ENTRY_IS_DEMO: &str = "W110_SERVICE_ENTRY_IS_DEMO";
 }
 
-pub const ALL_CODES: [&str; 16] = [
+pub const ALL_CODES: [&str; 26] = [
     codes::E101_INVALID_TRANSITION,
     codes::W102_MISSING_CONCURRENCY_GUARD,
     codes::W103_MISSING_ENSURES,
@@ -99,6 +109,16 @@ pub const ALL_CODES: [&str; 16] = [
     codes::E502_REFINEMENT_VIOLATION,
     codes::E503_UNDECLARED_NAME,
     codes::E601_PROJECT_INVALID,
+    codes::E602_INVALID_ROUTE,
+    codes::E603_PARAM_BINDING_INVALID,
+    codes::E604_UNKNOWN_RULE,
+    codes::E605_DUPLICATE_ROUTE,
+    codes::E606_RULE_ROUTED_TWICE,
+    codes::E607_ERROR_VARIANT_UNMAPPED,
+    codes::E608_INVALID_STATUS,
+    codes::E609_ERROR_MAPPING_ON_NON_RESULT,
+    codes::E610_PARAM_TYPE_NOT_BINDABLE,
+    codes::W110_SERVICE_ENTRY_IS_DEMO,
 ];
 
 #[cfg(test)]
@@ -132,6 +152,6 @@ mod tests {
         for c in ALL_CODES.iter() {
             assert!(seen.insert(*c), "重复诊断码: {}", c);
         }
-        assert_eq!(ALL_CODES.len(), 16);
+        assert_eq!(ALL_CODES.len(), 26);
     }
 }

@@ -191,7 +191,13 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     };
 
     match command.as_str() {
-        "check" => run_check(&source_files, format, no_cache, show_stats),
+        "check" => run_check(
+            &source_files,
+            format,
+            no_cache,
+            show_stats,
+            project.map(|p| p.entry),
+        ),
         "contract" => run_contract(&source_files, format),
         "new" => {
             // `hengc new rule --name <R> [--in <目录>]` / `hengc new project --name <名字> [--in <目录>]`
@@ -541,6 +547,7 @@ fn run_check(
     format: Format,
     no_cache: bool,
     show_stats: bool,
+    entry: Option<hengc::project::EntryMode>,
 ) -> Result<ExitCode, String> {
     let started = std::time::Instant::now();
 
@@ -564,7 +571,10 @@ fn run_check(
     } else {
         None
     };
-    let (diags, stats) = hengc::checks::check_files_with_stats(&files, cache.as_mut());
+    let (mut diags, stats) = hengc::checks::check_files_with_stats(&files, cache.as_mut());
+    // `service` 块需要看到全部 rule 与类型声明，因此在合并后的 HIR 上单独检查一次。
+    diags.extend(hengc::checks::service::check_service_files(&files, entry));
+    hengc::checks::sort_diagnostics(&mut diags);
     if use_cache {
         if let Some(c) = cache.as_ref() {
             let _ = hengc::cache::save(&cache_dir, c);
