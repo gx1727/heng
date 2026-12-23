@@ -255,3 +255,113 @@ fn cli_check_and_build_block_on_missing_import() {
     let stdout = String::from_utf8_lossy(&build.stdout);
     assert!(stdout.contains("E803_MISSING_IMPORT"), "{}", stdout);
 }
+
+#[test]
+fn alias_import_qualified_access_is_clean() {
+    let c = codes(&[
+        unit(
+            "models",
+            "pub type Qty = Int(min: 1); pub enum E { A; } pub function D(q: Qty): Qty { impl { return q; } }",
+        ),
+        unit(
+            "rules",
+            "import models as m;\nrule R(q: m.Qty): Result<m.Qty, m.E> { impl { let x = m.D(q); return Ok(x); } }",
+        ),
+    ]);
+    assert!(c.is_empty(), "{:?}", c);
+}
+
+#[test]
+fn alias_import_does_not_bring_unqualified_names() {
+    let c = codes(&[
+        unit("models", "pub type Qty = Int(min: 1);"),
+        unit(
+            "rules",
+            "import models as m;\nrule R(q: Qty) { impl @ai { let x = m.Qty; return Ok(q); } }",
+        ),
+    ]);
+    assert!(c.contains(&"E803_MISSING_IMPORT".to_string()), "{:?}", c);
+}
+
+#[test]
+fn unknown_qualifier_is_e806() {
+    let c = codes(&[
+        unit("models", "pub type Qty = Int(min: 1);"),
+        unit("rules", "rule R(q: z.Qty) { impl @ai { return Ok(q); } }"),
+    ]);
+    assert!(c.contains(&"E806_UNKNOWN_QUALIFIER".to_string()), "{:?}", c);
+}
+
+#[test]
+fn qualified_private_is_e802() {
+    let c = codes(&[
+        unit("models", "type Qty = Int(min: 1);"),
+        unit(
+            "rules",
+            "import models as m;\nrule R(q: m.Qty) { impl @ai { return Ok(q); } }",
+        ),
+    ]);
+    assert!(c.contains(&"E802_PRIVATE_ACCESS".to_string()), "{:?}", c);
+}
+
+#[test]
+fn qualified_access_disambiguates_two_modules() {
+    let c = codes(&[
+        unit("a", "pub type Qty = Int;"),
+        unit("b", "pub type Qty = Int;"),
+        unit(
+            "use",
+            "import a as ma;\nimport b as mb;\nrule R(q: ma.Qty, r: mb.Qty) { impl @ai { return Ok(q); } }",
+        ),
+    ]);
+    assert!(c.is_empty(), "{:?}", c);
+}
+
+#[test]
+fn alias_conflict_is_e805() {
+    let c = codes(&[
+        unit("a", "pub type Qty = Int;"),
+        unit("b", "pub type Other = Int;"),
+        unit(
+            "use",
+            "import a as x;\nimport b as x;\nrule R() { impl @ai {} }",
+        ),
+    ]);
+    assert!(c.contains(&"E805_DUPLICATE_MODULE".to_string()), "{:?}", c);
+}
+
+#[test]
+fn alias_used_in_service_route_is_clean() {
+    let c = codes(&[
+        unit(
+            "rules",
+            "pub rule R(): Result<Int, E> { impl @ai { return Ok(1); } }",
+        ),
+        unit(
+            "svc",
+            "import rules as r;\nservice S { route GET /a -> r.R; }",
+        ),
+    ]);
+    assert!(c.is_empty(), "{:?}", c);
+}
+
+#[test]
+fn qualified_usage_counts_for_w120() {
+    let c = codes(&[
+        unit("models", "pub type Qty = Int;"),
+        unit(
+            "rules",
+            "import models as m;\nrule R(q: m.Qty) { impl @ai {} }",
+        ),
+    ]);
+    assert!(!c.contains(&"W120_UNUSED_IMPORT".to_string()), "{:?}", c);
+}
+
+#[test]
+fn field_access_prefix_is_not_a_qualifier() {
+    let c = codes(&[unit(
+        "m",
+        "type SkuId = Id<Sku>;\nschema { Sku { id: SkuId; available_qty: Int; } }\nrule R(s: Sku): Result<Int, E> { impl { let q = s.available_qty; return Ok(q); } }",
+    )]);
+    assert!(c.is_empty(), "{:?}", c);
+}

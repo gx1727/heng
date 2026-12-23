@@ -100,9 +100,10 @@ pub mod codes {
     pub const E804_IMPORT_CONFLICT: &str = "E804_IMPORT_CONFLICT";
     pub const E805_DUPLICATE_MODULE: &str = "E805_DUPLICATE_MODULE";
     pub const W120_UNUSED_IMPORT: &str = "W120_UNUSED_IMPORT";
+    pub const E806_UNKNOWN_QUALIFIER: &str = "E806_UNKNOWN_QUALIFIER";
 }
 
-pub const ALL_CODES: [&str; 36] = [
+pub const ALL_CODES: [&str; 37] = [
     codes::E101_INVALID_TRANSITION,
     codes::W102_MISSING_CONCURRENCY_GUARD,
     codes::W103_MISSING_ENSURES,
@@ -139,6 +140,7 @@ pub const ALL_CODES: [&str; 36] = [
     codes::E804_IMPORT_CONFLICT,
     codes::E805_DUPLICATE_MODULE,
     codes::W120_UNUSED_IMPORT,
+    codes::E806_UNKNOWN_QUALIFIER,
 ];
 
 #[cfg(test)]
@@ -172,6 +174,6 @@ mod tests {
         for c in ALL_CODES.iter() {
             assert!(seen.insert(*c), "重复诊断码: {}", c);
         }
-        assert_eq!(ALL_CODES.len(), 36);
+        assert_eq!(ALL_CODES.len(), 37);
     }
 }

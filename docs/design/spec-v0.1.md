@@ -207,4 +207,5 @@ rule ReserveStock(
 |`**E804_IMPORT_CONFLICT**`|`ERROR`|两个被导入的模块导出同名名字，或与本地声明同名|只导入一个，或改名|
 |`**E805_DUPLICATE_MODULE**`|`ERROR`|两个文件 stem 相同，或同一模块被 import 两次|改名文件 / 删掉重复的 import|
 |`**W120_UNUSED_IMPORT**`|`WARN`|导入了模块但没有用到它的任何导出名|删掉该 `import`|
+|`**E806_UNKNOWN_QUALIFIER**`|`ERROR`|限定访问 `q.X` 的前缀 `q` 不是本文件 import 的模块名或别名|在顶部补 `import <模块> as q;` 或改正前缀|
 |`**W110_SERVICE_ENTRY_IS_DEMO**`|`WARN`|工程里有 `service` 块，但入口模式是 `demo`，HTTP 服务不会启动|把 `heng.toml` 的 `entry` 改成 `auto` 或 `custom`|
