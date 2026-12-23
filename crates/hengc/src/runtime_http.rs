@@ -425,13 +425,39 @@ pub fn error_body(code: &str, message: &str, context: Option<&str>) -> String {
     json_to_string(&Json::Obj(vec![("error".to_string(), Json::Obj(err))]))
 }
 
+/// 头部（含请求行与响应头）的最大字节数。
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+/// 请求体的最大字节数。
+pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// 读请求时的错误。
+#[derive(Debug)]
+pub enum RequestError {
+    /// 底层 IO 错误。
+    Io(std::io::Error),
+    /// 头部过大。
+    HeaderTooLarge,
+    /// 请求体过大。
+    BodyTooLarge,
+}
+
+impl From<std::io::Error> for RequestError {
+    fn from(e: std::io::Error) -> RequestError {
+        RequestError::Io(e)
+    }
+}
+
 /// 读一个 HTTP 请求；返回 `None` 表示对端关闭了连接。
-pub fn read_request(stream: &mut impl Read) -> std::io::Result<Option<Request>> {
+pub fn read_request(stream: &mut impl Read) -> Result<Option<Request>, RequestError> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 1024];
     let header_end = loop {
         if let Some(pos) = find(&buf, b"\r\n\r\n") {
             break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(RequestError::HeaderTooLarge);
         }
         let n = stream.read(&mut chunk)?;
         if n == 0 {
@@ -456,6 +482,9 @@ pub fn read_request(stream: &mut impl Read) -> std::io::Result<Option<Request>> 
         }
     }
 
+    if content_length > MAX_BODY_BYTES {
+        return Err(RequestError::BodyTooLarge);
+    }
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < content_length {
         let n = stream.read(&mut chunk)?;
@@ -588,8 +617,24 @@ pub fn serve<D: Dispatch + Send + 'static>(app: D, host: &str, port: u16) -> std
 
 /// 处理一个连接：读请求 → 分派 → 写响应。
 fn handle_connection<D: Dispatch>(shared: Arc<Mutex<D>>, mut stream: TcpStream) {
+    // 读超时：避免慢连接长期占住线程。
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let request = match read_request(&mut stream) {
         Ok(Some(r)) => r,
+        Err(RequestError::HeaderTooLarge) => {
+            let _ = write_response(
+                &mut stream,
+                &Response::json(431, error_body("HeaderTooLarge", "请求头过大", None)),
+            );
+            return;
+        }
+        Err(RequestError::BodyTooLarge) => {
+            let _ = write_response(
+                &mut stream,
+                &Response::json(413, error_body("BodyTooLarge", "请求体过大", None)),
+            );
+            return;
+        }
         _ => return,
     };
     let response = {

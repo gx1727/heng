@@ -1517,6 +1517,10 @@ pub const HTTP_SOURCE: &str = include_str!("runtime_http.rs");
 
 /// 类型的默认��（用于演示入口的播种）。
 fn default_value(hir: &HirProgram, ty: &str) -> String {
+    // `Option<T>` 的默认值是 None。
+    if ty.starts_with("Option<") {
+        return "None".to_string();
+    }
     let base = match ty.find('<') {
         Some(i) => &ty[..i],
         None => ty,
@@ -1759,6 +1763,9 @@ pub fn generate_service_with_hooks(hir: &HirProgram, has_middleware: bool) -> St
         "fn http_contract_panic(payload: Box<dyn std::any::Any + Send>) -> crate::runtime_http::Response {\n    let msg = if let Some(s) = payload.downcast_ref::<&str>() {\n        (*s).to_string()\n    } else if let Some(s) = payload.downcast_ref::<String>() {\n        s.clone()\n    } else {\n        \"未知 panic\".to_string()\n    };\n    let status = if msg.contains(\"requires violated\") {\n        422\n    } else if msg.contains(\"check violated\") {\n        409\n    } else {\n        500\n    };\n    crate::runtime_http::Response::json(status, crate::runtime_http::error_body(\"ContractViolation\", &msg, Some(&msg)))\n}\n\n",
     );
 
+    // 类型绑定的辅助函数（只生成本工程用到的）。
+    out.push_str(&gen_bind_helpers(hir));
+
     // 每条路由一个处理器。
     for s in &hir.services {
         for r in &s.routes {
@@ -1811,6 +1818,104 @@ pub fn generate_service_with_hooks(hir: &HirProgram, has_middleware: bool) -> St
     }
     out.push_str("        http_not_found()\n    }\n}\n");
     out
+}
+
+/// 生成 HTTP 参数绑定的辅助函数。
+///
+/// 绑定逻辑放在辅助函数里（而不是内联 match），生成的代码更好读，
+/// 也避免嵌套 `match match ... { } { }` 的解析歧义。
+fn gen_bind_helpers(hir: &HirProgram) -> String {
+    let mut out = String::new();
+    let mut need_int = false;
+    let mut need_float = false;
+    let mut need_text = false;
+    let mut need_bool = false;
+    let mut ids: Vec<String> = Vec::new();
+    let mut enums: Vec<(String, Vec<String>)> = Vec::new();
+
+    for service in &hir.services {
+        for route in &service.routes {
+            let rule = match hir.rules.iter().find(|r| r.name == route.rule) {
+                Some(r) => r,
+                None => continue,
+            };
+            for p in &rule.params {
+                collect_bind_kinds(
+                    &json_kind_of(hir, &p.ty),
+                    &mut need_int,
+                    &mut need_float,
+                    &mut need_text,
+                    &mut need_bool,
+                    &mut ids,
+                    &mut enums,
+                );
+            }
+        }
+    }
+
+    if need_int {
+        out.push_str("fn __heng_bind_int(v: &crate::runtime_http::Json, name: &str) -> Result<i64, String> {\n    match v {\n        crate::runtime_http::Json::Int(n) => Ok(*n),\n        _ => Err(format!(\"参数 '{}' 需要整数\", name)),\n    }\n}\n\n");
+    }
+    if need_float {
+        out.push_str("fn __heng_bind_float(v: &crate::runtime_http::Json, name: &str) -> Result<f64, String> {\n    match v {\n        crate::runtime_http::Json::Float(n) => Ok(*n),\n        _ => Err(format!(\"参数 '{}' 需要数字\", name)),\n    }\n}\n\n");
+    }
+    if need_text {
+        out.push_str("fn __heng_bind_text(v: &crate::runtime_http::Json, name: &str) -> Result<String, String> {\n    match v {\n        crate::runtime_http::Json::Str(s) => Ok(s.to_string()),\n        _ => Err(format!(\"参数 '{}' 需要字符串\", name)),\n    }\n}\n\n");
+    }
+    if need_bool {
+        out.push_str("fn __heng_bind_bool(v: &crate::runtime_http::Json, name: &str) -> Result<bool, String> {\n    match v {\n        crate::runtime_http::Json::Bool(b) => Ok(*b),\n        _ => Err(format!(\"参数 '{}' 需要布尔值\", name)),\n    }\n}\n\n");
+    }
+    for id in &ids {
+        // 用占位符替换，避免手写 format! 的大括号转义。
+        let tmpl = "#[allow(non_snake_case)]\nfn __heng_bind_id_@ID@(v: &crate::runtime_http::Json, name: &str) -> Result<@ID@, String> {\n    match v {\n        crate::runtime_http::Json::Str(s) => match s.parse::<u64>() {\n            Ok(x) => Ok(@ID@::new(x)),\n            Err(_) => Err(format!(\"参数 \'{}\' 不是合法 ID\", name)),\n        },\n        _ => Err(format!(\"参数 \'{}\' 需要字符串形式的 ID\", name)),\n    }\n}\n\n";
+        out.push_str(&tmpl.replace("@ID@", id));
+    }
+    for (name, variants) in &enums {
+        let tmpl = "#[allow(non_snake_case)]\nfn __heng_bind_enum_@NAME@(v: &crate::runtime_http::Json, name: &str) -> Result<@NAME@, String> {\n    match v {\n        crate::runtime_http::Json::Str(s) => match s.as_str() {\n@ARMS@            _ => Err(format!(\"参数 \'{}\' 不是合法取值\", name)),\n        },\n        _ => Err(format!(\"参数 \'{}\' 需要字符串\", name)),\n    }\n}\n\n";
+        let mut arms = String::new();
+        for v in variants {
+            let _ = writeln!(arms, "            \"{}\" => Ok({}::{}),", v, name, v);
+        }
+        out.push_str(&tmpl.replace("@NAME@", name).replace("@ARMS@", &arms));
+    }
+    // 可选参数：null 或缺省 → None。
+    out.push_str("fn __heng_bind_option<T, F>(v: &crate::runtime_http::Json, name: &str, f: F) -> Result<Option<T>, String>\nwhere\n    F: Fn(&crate::runtime_http::Json, &str) -> Result<T, String>,\n{\n    match v {\n        crate::runtime_http::Json::Null => Ok(None),\n        other => Ok(Some(f(other, name)?)),\n    }\n}\n\n");
+    out
+}
+
+/// 收集一个参数类型需要的绑定辅助函数。
+#[allow(clippy::too_many_arguments)]
+fn collect_bind_kinds(
+    kind: &JsonKind,
+    need_int: &mut bool,
+    need_float: &mut bool,
+    need_text: &mut bool,
+    need_bool: &mut bool,
+    ids: &mut Vec<String>,
+    enums: &mut Vec<(String, Vec<String>)>,
+) {
+    match kind {
+        JsonKind::Int => *need_int = true,
+        JsonKind::Float => *need_float = true,
+        JsonKind::Text => *need_text = true,
+        JsonKind::Bool => *need_bool = true,
+        JsonKind::Id(name) => {
+            if !ids.contains(name) {
+                ids.push(name.clone());
+            }
+        }
+        JsonKind::Enum(name, variants) => {
+            if !enums.iter().any(|(n, _)| n == name) {
+                enums.push((name.clone(), variants.clone()));
+            }
+        }
+        JsonKind::Option(inner) => {
+            collect_bind_kinds(
+                inner, need_int, need_float, need_text, need_bool, ids, enums,
+            );
+        }
+        _ => {}
+    }
 }
 
 /// 生成一条路由的处理器。
@@ -1889,9 +1994,12 @@ fn generate_route_handler(hir: &HirProgram, route: &crate::hir::HirRoute) -> Str
                 }
             },
         };
-        let json_expr = gen_source_expr(hir, &kind, &source, &p.name);
-        let conv = gen_convert_expr(hir, &kind, &json_expr, &p.name);
-        let _ = writeln!(out, "    let {}: {} = match {} {{", p.name, rust_ty, conv);
+        // 先把输入取成一个 JSON 值，再交给类型专用的绑定函数。
+        let src_var = format!("__src_{}", p.name);
+        let source_expr = gen_source_expr(hir, &kind, &source, &p.name);
+        let _ = writeln!(out, "    let {} = {};", src_var, source_expr);
+        let bind = gen_bind_call(hir, &kind, &src_var, &p.name);
+        let _ = writeln!(out, "    let {}: {} = match {} {{", p.name, rust_ty, bind);
         out.push_str("        Ok(v) => v,\n");
         out.push_str("        Err(e) => return http_bad_request(&e),\n    };\n");
         // 取值域（精炼类型）是契约的一部分：HTTP 边界必须校验。
@@ -2044,6 +2152,13 @@ fn json_kind_of(hir: &HirProgram, ty: &str) -> JsonKind {
 
 /// Rust 类型名 → JSON 类别。
 fn json_kind_of_rust(hir: &HirProgram, rust: &str) -> JsonKind {
+    match rust {
+        "i64" | "u64" => return JsonKind::Int,
+        "f64" => return JsonKind::Float,
+        "String" => return JsonKind::Text,
+        "bool" => return JsonKind::Bool,
+        _ => {}
+    }
     if let Some(decl) = hir.types.iter().find(|x| x.name == rust) {
         return match &decl.kind {
             crate::hir::HirTypeKind::Alias { target } => json_kind_of(hir, target),
@@ -2097,14 +2212,62 @@ fn gen_source_expr(_hir: &HirProgram, kind: &JsonKind, source: &BindSource, para
         }
         BindSource::Query => {
             let inner = gen_raw_source_expr(kind, "v", param);
+            if matches!(kind, JsonKind::Option(_)) {
+                // 可选参数：没传就是 None。
+                return format!(
+                    "match req.query_param(\"{}\") {{ Some(v) => {}, None => &crate::runtime_http::Json::Null }}",
+                    param, inner
+                );
+            }
             format!(
                 "match req.query_param(\"{}\") {{ Some(v) => {}, None => return http_bad_request(\"缺少查询参数 '{}'\") }}",
                 param, inner, param
             )
         }
-        BindSource::Body => format!(
-            "match body_obj.get(\"{}\") {{ Some(v) => v, None => return http_bad_request(\"缺少参数 '{}'\") }}",
-            param, param
+        BindSource::Body => {
+            if matches!(kind, JsonKind::Option(_)) {
+                // 可选参数：没这个字段就是 None。
+                return format!(
+                    "match body_obj.get(\"{}\") {{ Some(v) => v, None => &crate::runtime_http::Json::Null }}",
+                    param
+                );
+            }
+            format!(
+                "match body_obj.get(\"{}\") {{ Some(v) => v, None => return http_bad_request(\"缺少参数 '{}'\") }}",
+                param, param
+            )
+        }
+    }
+}
+
+/// 生成绑定函数调用（类型专用的辅助函数）。
+fn gen_bind_call(_hir: &HirProgram, kind: &JsonKind, src: &str, param: &str) -> String {
+    match kind {
+        JsonKind::Int => format!("__heng_bind_int({}, \"{}\")", src, param),
+        JsonKind::Float => format!("__heng_bind_float({}, \"{}\")", src, param),
+        JsonKind::Text => format!("__heng_bind_text({}, \"{}\")", src, param),
+        JsonKind::Bool => format!("__heng_bind_bool({}, \"{}\")", src, param),
+        JsonKind::Id(name) => format!("__heng_bind_id_{}({}, \"{}\")", name, src, param),
+        JsonKind::Enum(name, _) => {
+            format!("__heng_bind_enum_{}({}, \"{}\")", name, src, param)
+        }
+        JsonKind::Option(inner) => {
+            let f = gen_bind_call(_hir, inner, src, param);
+            let fname = match &**inner {
+                JsonKind::Int => "__heng_bind_int".to_string(),
+                JsonKind::Float => "__heng_bind_float".to_string(),
+                JsonKind::Text => "__heng_bind_text".to_string(),
+                JsonKind::Bool => "__heng_bind_bool".to_string(),
+                JsonKind::Id(n) => format!("__heng_bind_id_{}", n),
+                JsonKind::Enum(n, _) => format!("__heng_bind_enum_{}", n),
+                _ => "__heng_bind_text".to_string(),
+            };
+            let _ = f;
+            format!("__heng_bind_option({}, \"{}\", {})", src, param, fname)
+        }
+        _ => format!(
+            "Err(\"参数 '{}' 的类型不能从 HTTP 绑定\".to_string())",
+            param
         ),
     }
 }
@@ -2135,58 +2298,6 @@ fn gen_raw_source_expr(kind: &JsonKind, raw: &str, param: &str) -> String {
         ),
         _ => format!(
             "&crate::runtime_http::Json::Null /* 参数 '{}' 类型不支持绑定 */",
-            param
-        ),
-    }
-}
-
-/// JSON 值 → 目标类型的转换表达式（`Result<T, String>`）。
-fn gen_convert_expr(hir: &HirProgram, kind: &JsonKind, expr: &str, param: &str) -> String {
-    let _ = hir;
-    match kind {
-        JsonKind::Int => format!(
-            "match {} {{ crate::runtime_http::Json::Int(n) => Ok(*n), _ => Err(\"参数 '{}' 需要整数\".to_string()) }}",
-            expr, param
-        ),
-        JsonKind::Float => format!(
-            "match {} {{ crate::runtime_http::Json::Float(n) => Ok(*n), _ => Err(\"参数 '{}' 需要数字\".to_string()) }}",
-            expr, param
-        ),
-        JsonKind::Text => format!(
-            "match {} {{ crate::runtime_http::Json::Str(s) => Ok(s.clone()), _ => Err(\"参数 '{}' 需要字符串\".to_string()) }}",
-            expr, param
-        ),
-        JsonKind::Bool => format!(
-            "match {} {{ crate::runtime_http::Json::Bool(b) => Ok(*b), _ => Err(\"参数 '{}' 需要布尔值\".to_string()) }}",
-            expr, param
-        ),
-        JsonKind::Id(name) => format!(
-            "match {} {{ crate::runtime_http::Json::Str(s) => match s.parse::<u64>() {{ Ok(v) => Ok({}::new(v)), Err(_) => Err(\"参数 '{}' 不是合法 ID\".to_string()) }}, _ => Err(\"参数 '{}' 需要字符串形式的 ID\".to_string()) }}",
-            expr, name, param, param
-        ),
-        JsonKind::Enum(name, variants) => {
-            let mut arms = String::new();
-            for v in variants {
-                let _ = write!(arms, "\"{}\" => Ok({}::{}), ", v, name, v);
-            }
-            format!(
-                "match {} {{ crate::runtime_http::Json::Str(s) => match s.as_str() {{ {} _ => Err(\"参数 '{}' 不是合法取值\".to_string()) }}, _ => Err(\"参数 '{}' 需要字符串\".to_string()) }}",
-                expr, arms, param, param
-            )
-        }
-        JsonKind::Option(inner) => {
-            let inner_conv = gen_convert_expr(hir, inner, "other", param);
-            format!(
-                "match {} {{ crate::runtime_http::Json::Null => Ok(None), other => Ok(Some(match {} {{ Ok(v) => v, Err(e) => return http_bad_request(&e) }})) }}",
-                expr, inner_conv
-            )
-        }
-        JsonKind::Row(_) => format!(
-            "Err(\"参数 '{}' 的类型不能从 HTTP 绑定\".to_string())",
-            param
-        ),
-        JsonKind::Unsupported => format!(
-            "Err(\"参数 '{}' 的类型不能从 HTTP 绑定\".to_string())",
             param
         ),
     }

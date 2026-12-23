@@ -70,3 +70,50 @@ fn build_generates_service_project_with_routes() {
     let cargo_toml = std::fs::read_to_string(dir.join("out/Cargo.toml")).unwrap();
     assert!(cargo_toml.contains("name = \"ordersvc\""), "{}", cargo_toml);
 }
+
+#[test]
+fn optional_body_param_may_be_omitted() {
+    let dir = std::env::temp_dir().join("hengc-service-build-opt");
+    let _ = std::fs::remove_dir_all(&dir);
+    write_project(
+        &dir,
+        "[project]\nname = \"optsvc\"\nentry = \"auto\"\n\n[sources]\nfiles = [\"src/a.heng\"]\n",
+        &[(
+            "a.heng",
+            r#"
+        type SkuId = Id<Sku>;
+        type Qty = Int(min: 1);
+        enum OrderError { OutOfStock; }
+        schema { Sku { id: SkuId; available_qty: Int; } }
+        rule PlaceOrder(sku_id: SkuId, qty: Qty, note: Option<String>): Result<Int, OrderError> {
+          contract { requires(qty >= 1); }
+          effects { write(db.Sku, by: sku_id, max_rows: 1, versioned); }
+          impl @ai { db.Sku.set_available(id: sku_id, available_qty: qty); return Ok(qty); }
+        }
+        service Orders { route POST /orders/{sku_id} -> PlaceOrder { path sku_id: SkuId; body qty: Qty; body note: Option<String>; error OutOfStock -> 409; } }
+    "#,
+        )],
+    );
+    let out = hengc()
+        .args([
+            "build",
+            "--project",
+            dir.join("heng.toml").to_str().unwrap(),
+            "--out",
+            dir.join("out").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let app = std::fs::read_to_string(dir.join("out/src/app.rs")).unwrap();
+    // 可选参数缺失时不报 400，而是当成 None。
+    assert!(
+        app.contains("None => &crate::runtime_http::Json::Null"),
+        "{}",
+        app
+    );
+}

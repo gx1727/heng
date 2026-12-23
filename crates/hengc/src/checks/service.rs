@@ -512,7 +512,10 @@ fn bindable_type(hir: &HirProgram, ty: &str) -> bool {
             HirTypeKind::Int { .. } | HirTypeKind::Decimal { .. } | HirTypeKind::Id { .. } => true,
         };
     }
-    if matches!(t, "Int" | "Decimal" | "Text" | "Bool") {
+    if matches!(
+        t,
+        "Int" | "UInt" | "Decimal" | "Text" | "Bool" | "String" | "Timestamp" | "Duration"
+    ) {
         return true;
     }
     hir.enums.iter().any(|e| e.name == t)

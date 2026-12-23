@@ -63,3 +63,28 @@ fn error_body_has_stable_shape() {
         Some("OutOfStock")
     );
 }
+
+#[test]
+fn rejects_oversized_header() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"GET / HTTP/1.1\r\n");
+    // 头部超过 64 KiB。
+    for i in 0..2000 {
+        raw.extend_from_slice(format!("X-Pad-{}: {}\r\n", i, "y".repeat(64)).as_bytes());
+    }
+    raw.extend_from_slice(b"\r\n");
+    let mut buf = raw.as_slice();
+    let err = read_request(&mut buf).unwrap_err();
+    assert!(matches!(err, RequestError::HeaderTooLarge), "{:?}", err);
+}
+
+#[test]
+fn rejects_oversized_body() {
+    let raw = format!(
+        "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+        MAX_BODY_BYTES + 1
+    );
+    let mut buf = raw.as_bytes();
+    let err = read_request(&mut buf).unwrap_err();
+    assert!(matches!(err, RequestError::BodyTooLarge), "{:?}", err);
+}
