@@ -31,12 +31,25 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut idx = 0usize;
     let command = args[0].clone();
     idx += 1;
-    // 子命令词（`new rule` / `spec test`）是子命令的一部分，先跳过它再解析选项。
+    // 子命令词（`new rule` / `new project` / `spec test`）是子命令的一部分，先跳过它再解析选项。
+    let mut new_kind = NewKind::Rule;
     if command == "new" {
-        if args.get(1).map(|s| s.as_str()) != Some("rule") {
-            return Err("用法: hengc new rule --name <名字> [--in <目录>]".to_string());
+        match args.get(1).map(|s| s.as_str()) {
+            Some("rule") => {
+                new_kind = NewKind::Rule;
+                idx = 2;
+            }
+            Some("project") => {
+                new_kind = NewKind::Project;
+                idx = 2;
+            }
+            _ => {
+                return Err(
+                    "用法: hengc new rule --name <名字> [--in <目录>] 或 hengc new project --name <名字> [--in <目录>]"
+                        .to_string(),
+                )
+            }
         }
-        idx = 2;
     } else if command == "spec" {
         if args.get(1).map(|s| s.as_str()) != Some("test") {
             return Err("用法: hengc spec test [--out <目录>] <文件>...".to_string());
@@ -56,6 +69,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut features: Vec<String> = Vec::new();
     let mut rule_name: Option<String> = None;
     let mut rule_in: Option<String> = None;
+    let mut project_path: Option<String> = None;
     while idx < args.len() && args[idx].starts_with("--") {
         match args[idx].as_str() {
             "--format" => {
@@ -140,21 +154,60 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 db_mode = Some(v.clone());
                 idx += 1;
             }
+            "--project" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--project 需要取值".to_string())?;
+                project_path = Some(v.clone());
+                idx += 1;
+            }
             other => return Err(format!("未知选项 '{}'", other)),
         }
     }
     let paths: Vec<String> = args[idx..].to_vec();
 
+    // 源文件来源：`--project` 工程清单，或直接给文件，或（两者都不给时）沿用旧行为扫描当前目录。
+    let source = if command == "new" {
+        InputSource::Files(Vec::new())
+    } else if command == "impact" {
+        // `hengc impact <名字> <文件>...`：第一个位置参数是改动名，其余是源文件。
+        match resolve_inputs(project_path.as_deref(), &paths[1..]) {
+            Ok(s) => s,
+            Err(InputError::Usage(msg)) => return Err(msg),
+            Err(InputError::Project(e)) => return Ok(report_project_error(&e, format)),
+        }
+    } else {
+        match resolve_inputs(project_path.as_deref(), &paths) {
+            Ok(s) => s,
+            Err(InputError::Usage(msg)) => return Err(msg),
+            Err(InputError::Project(e)) => return Ok(report_project_error(&e, format)),
+        }
+    };
+    let source_files = input_files(&source);
+    let project = match &source {
+        InputSource::Project(p) => Some(p.as_ref()),
+        InputSource::Files(_) => None,
+    };
+
     match command.as_str() {
-        "check" => run_check(&paths, format, no_cache, show_stats),
-        "contract" => run_contract(&paths, format),
+        "check" => run_check(&source_files, format, no_cache, show_stats),
+        "contract" => run_contract(&source_files, format),
         "new" => {
-            // `hengc new rule --name <R> [--in <目录>]`
+            // `hengc new rule --name <R> [--in <目录>]` / `hengc new project --name <名字> [--in <目录>]`
             if !paths.is_empty() {
-                return Err("用法: hengc new rule --name <名字> [--in <目录>]".to_string());
+                return Err(match new_kind {
+                    NewKind::Rule => "用法: hengc new rule --name <名字> [--in <目录>]".to_string(),
+                    NewKind::Project => {
+                        "用法: hengc new project --name <名字> [--in <目录>]".to_string()
+                    }
+                });
             }
             let name = rule_name.ok_or_else(|| "--name 需要取值".to_string())?;
             let dir = PathBuf::from(rule_in.unwrap_or_else(|| ".".to_string()));
+            if let NewKind::Project = new_kind {
+                return run_new_project(&name, &dir);
+            }
             let out_file = dir.join(format!("{}.heng", name));
             if out_file.exists() {
                 return Err(format!("文件已存在，不覆盖: {}", out_file.display()));
@@ -183,12 +236,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "spec" => {
             // `hengc spec test [--out <目录>] [--db <memory|sqlite>] <文件>...`
             // 跳过 `test` 子命令词。
-            let paths: Vec<String> = paths
-                .iter()
-                .skip_while(|p| p.as_str() == "test")
-                .cloned()
-                .collect();
-            let programs = load_programs(&paths)?;
+            let programs = load_programs(&source_files)?;
             let mut hir = hengc::hir::HirProgram::default();
             for ast in &programs {
                 let h = hengc::hir::build_hir(ast);
@@ -214,6 +262,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
             let mut server = Server::new();
+            if let Some(p) = project {
+                server.set_root(&p.root);
+            }
             use std::io::Write;
             // 用 read_frame + parse_message 区分「EOF」与「畸形帧」：
             // EOF 才退出，畸形帧跳过并继续服务。
@@ -230,7 +281,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::from(0))
         }
         "view" => {
-            let programs = load_programs(&paths)?;
+            let programs = load_programs(&source_files)?;
             let mut hir = hengc::hir::HirProgram::default();
             for ast in &programs {
                 let h = hengc::hir::build_hir(ast);
@@ -269,7 +320,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 return Err("用法: hengc impact <实体|状态|类型> <文件>...".to_string());
             }
             let changed = paths[0].clone();
-            let programs = load_programs(&paths[1..])?;
+            let programs = load_programs(&source_files)?;
             let mut hir = hengc::hir::HirProgram::default();
             for ast in &programs {
                 let h = hengc::hir::build_hir(ast);
@@ -302,7 +353,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::from(0))
         }
         "coverage" => {
-            let programs = load_programs(&paths)?;
+            let programs = load_programs(&source_files)?;
             let mut hir = hengc::hir::HirProgram::default();
             for ast in &programs {
                 let h = hengc::hir::build_hir(ast);
@@ -326,14 +377,16 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         "build" => {
             let dir = out_dir.unwrap_or_else(|| DEFAULT_OUT_DIR.to_string());
-            let mode = db_mode.unwrap_or_else(|| "memory".to_string());
+            let mode = db_mode
+                .or_else(|| project.map(|p| p.db.clone()))
+                .unwrap_or_else(|| "memory".to_string());
             if mode != "memory" && mode != "sqlite" && mode != "postgres" {
                 return Err(format!(
                     "未知存储后端 '{}'（支持 memory / sqlite / postgres）",
                     mode
                 ));
             }
-            run_build(&paths, Path::new(&dir), &mode)
+            run_build(&source_files, Path::new(&dir), &mode)
         }
         other => Err(format!(
             "未知子命令 '{}'，仅支持 check、contract、coverage、build 与 new",
@@ -342,12 +395,132 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
 }
 
+/// `hengc new` 的两种形态。
+enum NewKind {
+    Rule,
+    Project,
+}
+
+/// 源文件来源：工程清单或直接给定的文件。
+enum InputSource {
+    Project(Box<hengc::project::Project>),
+    Files(Vec<PathBuf>),
+}
+
+/// 输入解析失败：用法错误（退出码 2）或工程配置错误（E601，退出码 1）。
+enum InputError {
+    Usage(String),
+    Project(hengc::project::ProjectError),
+}
+
+/// 解析源文件来源：`--project` 与位置参数互斥；都不给时沿用旧行为（扫描当前目录）。
+fn resolve_inputs(project: Option<&str>, paths: &[String]) -> Result<InputSource, InputError> {
+    if let Some(p) = project {
+        if !paths.is_empty() {
+            return Err(InputError::Usage(
+                "--project 与文件路径不能同时使用".to_string(),
+            ));
+        }
+        let proj = hengc::project::load_project(Path::new(p)).map_err(InputError::Project)?;
+        return Ok(InputSource::Project(Box::new(proj)));
+    }
+    if paths.is_empty() {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if let Some(found) = hengc::project::discover_project(&cwd) {
+            let proj = hengc::project::load_project(&found).map_err(InputError::Project)?;
+            return Ok(InputSource::Project(Box::new(proj)));
+        }
+        // 没有工程清单：沿用旧行为，扫描当前目录下的 .heng。
+        return Ok(InputSource::Files(Vec::new()));
+    }
+    Ok(InputSource::Files(
+        paths.iter().map(PathBuf::from).collect(),
+    ))
+}
+
+/// 取出来源对应的文件列表。
+fn input_files(source: &InputSource) -> Vec<PathBuf> {
+    match source {
+        InputSource::Project(p) => p.files.clone(),
+        InputSource::Files(f) => f.clone(),
+    }
+}
+
+/// 工程配置错误 → E601 诊断（写 stdout，退出码 1）。
+fn report_project_error(err: &hengc::project::ProjectError, format: Format) -> ExitCode {
+    let d = hengc::diagnostic::Diagnostic::error(
+        hengc::diagnostic::codes::E601_PROJECT_INVALID,
+        "project",
+        err.line,
+        err.message.clone(),
+    );
+    match format {
+        Format::Text => {
+            println!(
+                "[line {}] [{}] {} ({}): {}",
+                d.line,
+                d.severity.as_str(),
+                d.code,
+                d.rule,
+                d.message
+            );
+        }
+        Format::Json => {
+            let items = vec![serde_json::json!({
+                "code": d.code,
+                "severity": d.severity.as_str(),
+                "rule": d.rule,
+                "line": d.line,
+                "message": d.message,
+            })];
+            let out = serde_json::json!({
+                "diagnostics": items,
+                "summary": { "errors": 1, "warnings": 0 },
+            });
+            println!(
+                "{}",
+                serde_json::to_string(&out)
+                    .map_err(|e| e.to_string())
+                    .unwrap_or_default()
+            );
+        }
+    }
+    ExitCode::from(1)
+}
+
+/// `hengc new project --name <名字> [--in <目录>]`：生成工程骨架。
+fn run_new_project(name: &str, dir: &Path) -> Result<ExitCode, String> {
+    let toml_path = dir.join("heng.toml");
+    if toml_path.exists() {
+        return Err(format!("文件已存在，不覆盖: {}", toml_path.display()));
+    }
+    let src_dir = dir.join("src");
+    let main_heng = src_dir.join("main.heng");
+    if main_heng.exists() {
+        return Err(format!("文件已存在，不覆盖: {}", main_heng.display()));
+    }
+    std::fs::create_dir_all(&src_dir).map_err(|e| e.to_string())?;
+    let toml = format!(
+        "[project]\nname = \"{}\"\ndb = \"memory\"\nentry = \"auto\"\n\n[service]\nhost = \"127.0.0.1\"\nport = 8080\n\n[sources]\nfiles = [\"src/main.heng\"]\n",
+        name
+    );
+    std::fs::write(&toml_path, toml).map_err(|e| e.to_string())?;
+    std::fs::write(
+        &main_heng,
+        "// 在这里写类型、状态、schema、rule 与 service 块。\ntype Quantity = Int(min: 1);\n",
+    )
+    .map_err(|e| e.to_string())?;
+    println!("已生成 {}", toml_path.display());
+    println!("已生成 {}", main_heng.display());
+    Ok(ExitCode::from(0))
+}
+
 /// 读入并解析所有 `.heng` 文件。
-fn load_programs(paths: &[String]) -> Result<Vec<ProgramAst>, String> {
+fn load_programs(paths: &[PathBuf]) -> Result<Vec<ProgramAst>, String> {
     let files = if paths.is_empty() {
         collect_heng_files(Path::new("."))
     } else {
-        paths.iter().map(PathBuf::from).collect()
+        paths.to_vec()
     };
     if files.is_empty() {
         return Err("没有可检查的 .heng 文件".to_string());
@@ -364,7 +537,7 @@ fn load_programs(paths: &[String]) -> Result<Vec<ProgramAst>, String> {
 }
 
 fn run_check(
-    paths: &[String],
+    paths: &[PathBuf],
     format: Format,
     no_cache: bool,
     show_stats: bool,
@@ -375,7 +548,7 @@ fn run_check(
     let files: Vec<PathBuf> = if paths.is_empty() {
         collect_heng_files(Path::new("."))
     } else {
-        paths.iter().map(PathBuf::from).collect()
+        paths.to_vec()
     };
     if files.is_empty() {
         return Err("没有可检查的 .heng 文件".to_string());
@@ -457,7 +630,7 @@ fn run_check(
     }
 }
 
-fn run_contract(paths: &[String], format: Format) -> Result<ExitCode, String> {
+fn run_contract(paths: &[PathBuf], format: Format) -> Result<ExitCode, String> {
     let programs = load_programs(paths)?;
 
     let mut rows: Vec<(String, String, &'static str, usize)> = Vec::new();
@@ -579,7 +752,7 @@ fn project_main_rs(db_mode: &str) -> String {
 }
 
 /// `hengc build`：生成 cargo 项目并编译，产出原生可执行文件。
-fn run_build(paths: &[String], out_dir: &Path, db_mode: &str) -> Result<ExitCode, String> {
+fn run_build(paths: &[PathBuf], out_dir: &Path, db_mode: &str) -> Result<ExitCode, String> {
     let programs = load_programs(paths)?;
     let mut hir = hengc::hir::HirProgram::default();
     for ast in &programs {

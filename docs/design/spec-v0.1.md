@@ -187,3 +187,4 @@ rule ReserveStock(
 |`E502_REFINEMENT_VIOLATION`|`ERROR`|字面量默认值违反精炼类型约束|修正字面量或放宽 refinement 约束|
 |`E503_UNDECLARED_NAME`|`ERROR`|引用了未声明的类型、schema 实体或 `Id<T>` 的实体|补齐 `type` / `schema` 声明|
 |`**E301_UNSAFE_TRANSACTION_EXIT**`|`ERROR`|`transaction` 块内直接 `return`，或缺少 `on_abort` 回滚出口|改用 `raise` 触发事务回滚并补齐 `on_abort`|
+|`**E601_PROJECT_INVALID**`|`ERROR`|`heng.toml` 工程清单有未知配置项 / 配置段、缺少必填项，或源文件不存在|按工程清单格式修正 `heng.toml`|

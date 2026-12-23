@@ -79,9 +79,10 @@ pub mod codes {
     pub const E501_TYPE_MISMATCH: &str = "E501_TYPE_MISMATCH";
     pub const E502_REFINEMENT_VIOLATION: &str = "E502_REFINEMENT_VIOLATION";
     pub const E503_UNDECLARED_NAME: &str = "E503_UNDECLARED_NAME";
+    pub const E601_PROJECT_INVALID: &str = "E601_PROJECT_INVALID";
 }
 
-pub const ALL_CODES: [&str; 15] = [
+pub const ALL_CODES: [&str; 16] = [
     codes::E101_INVALID_TRANSITION,
     codes::W102_MISSING_CONCURRENCY_GUARD,
     codes::W103_MISSING_ENSURES,
@@ -97,6 +98,7 @@ pub const ALL_CODES: [&str; 15] = [
     codes::E501_TYPE_MISMATCH,
     codes::E502_REFINEMENT_VIOLATION,
     codes::E503_UNDECLARED_NAME,
+    codes::E601_PROJECT_INVALID,
 ];
 
 #[cfg(test)]
@@ -130,6 +132,6 @@ mod tests {
         for c in ALL_CODES.iter() {
             assert!(seen.insert(*c), "重复诊断码: {}", c);
         }
-        assert_eq!(ALL_CODES.len(), 15);
+        assert_eq!(ALL_CODES.len(), 16);
     }
 }

@@ -34,6 +34,12 @@ impl Server {
         }
     }
 
+    /// 设置工程根目录（来自 `heng.toml`）并扫描项目文件。
+    pub fn set_root(&mut self, dir: &std::path::Path) {
+        self.scan_project(dir);
+        self.root = Some(dir.to_path_buf());
+    }
+
     /// 处理一条消息；返回 `false` 表示应当退出。
     pub fn handle(&mut self, msg: &Message, out: &mut impl Write) -> bool {
         match msg.method.as_str() {
