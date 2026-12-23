@@ -207,3 +207,51 @@ fn cross_file_reference_without_pub_or_import_is_reported() {
         codes
     );
 }
+
+#[test]
+fn cli_check_and_build_block_on_missing_import() {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join("hengc-module-cli");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("heng.toml"),
+        "[project]\nname = \"modcli\"\nentry = \"demo\"\n\n[sources]\nfiles = [\"src/models.heng\", \"src/rules.heng\"]\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/models.heng"), "pub type Qty = Int(min: 1);\n").unwrap();
+    std::fs::write(
+        dir.join("src/rules.heng"),
+        "rule R(q: Qty): Result<Int, E> { impl @ai { return Ok(q); } }\n",
+    )
+    .unwrap();
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let check = Command::new(env!("CARGO_BIN_EXE_hengc"))
+        .current_dir(&root)
+        .args([
+            "check",
+            "--project",
+            dir.join("heng.toml").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&check.stdout);
+    assert!(stdout.contains("E803_MISSING_IMPORT"), "{}", stdout);
+
+    let build = Command::new(env!("CARGO_BIN_EXE_hengc"))
+        .current_dir(&root)
+        .args([
+            "build",
+            "--project",
+            dir.join("heng.toml").to_str().unwrap(),
+            "--out",
+            dir.join("out").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(build.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&build.stdout);
+    assert!(stdout.contains("E803_MISSING_IMPORT"), "{}", stdout);
+}
