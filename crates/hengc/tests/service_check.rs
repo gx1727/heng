@@ -76,7 +76,7 @@ fn non_bindable_param_type_is_e610() {
 #[test]
 fn clean_service_has_no_diagnostics() {
     let c = codes(
-        "enum E { A; } rule R(id: Id<Order>, qty: Int): Result<Int, E> { impl @ai {} } service S { route POST /orders -> R { path id: Id<Order>; body qty: Int; error A -> 409; } }",
+        "enum E { A; } rule R(id: Id<Order>, qty: Int): Result<Int, E> { impl @ai {} } service S { route POST /orders/{id} -> R { path id: Id<Order>; body qty: Int; error A -> 409; } }",
     );
     assert!(c.is_empty(), "{:?}", c);
 }

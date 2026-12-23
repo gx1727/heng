@@ -7,7 +7,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 /// 单元格值。
 #[derive(Debug, Clone, PartialEq)]
@@ -99,7 +100,7 @@ pub struct Schema {
 }
 
 /// 存储后端。
-pub trait Backend {
+pub trait Backend: Send {
     fn get(&self, table: &str, key: i64) -> Result<Option<Vec<Value>>, DbError>;
     fn insert(&self, table: &str, key: i64, values: Vec<Value>) -> Result<(), DbError>;
     fn update(
@@ -282,7 +283,7 @@ impl Backend for MemoryBackend {
 
 /// 类型化的表视图：把后端的行转成实体类型。
 pub struct Table<T> {
-    backend: Rc<RefCell<dyn Backend>>,
+    backend: Arc<Mutex<dyn Backend>>,
     table: &'static str,
     to_values: fn(&T) -> Vec<Value>,
     from_values: fn(&[Value]) -> T,
@@ -290,7 +291,7 @@ pub struct Table<T> {
 
 impl<T: Entity> Table<T> {
     pub fn new(
-        backend: Rc<RefCell<dyn Backend>>,
+        backend: Arc<Mutex<dyn Backend>>,
         table: &'static str,
         to_values: fn(&T) -> Vec<Value>,
         from_values: fn(&[Value]) -> T,
@@ -304,19 +305,22 @@ impl<T: Entity> Table<T> {
     }
 
     pub fn get(&self, key: i64) -> Result<Option<T>, DbError> {
-        let row = self.backend.borrow_mut().get(self.table, key)?;
+        let row = self.backend.lock().unwrap().get(self.table, key)?;
         Ok(row.as_ref().map(|v| (self.from_values)(v)))
     }
 
     pub fn rows(&self) -> Result<Vec<T>, DbError> {
-        let rows = self.backend.borrow_mut().rows(self.table)?;
+        let rows = self.backend.lock().unwrap().rows(self.table)?;
         Ok(rows.iter().map(|v| (self.from_values)(v)).collect())
     }
 
     pub fn insert(&self, row: T) -> Result<T, DbError> {
         let key = row.key();
         let values = (self.to_values)(&row);
-        self.backend.borrow_mut().insert(self.table, key, values)?;
+        self.backend
+            .lock()
+            .unwrap()
+            .insert(self.table, key, values)?;
         Ok(row)
     }
 
@@ -335,7 +339,8 @@ impl<T: Entity> Table<T> {
         f(&mut current);
         let values = (self.to_values)(&current);
         self.backend
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .update(self.table, key, expected_version, values)
     }
 }
@@ -398,7 +403,7 @@ mod tests {
         }
     }
 
-    fn memory() -> Rc<RefCell<dyn Backend>> {
+    fn memory() -> Arc<Mutex<dyn Backend>> {
         let schema = Schema {
             tables: vec![TableSchema {
                 name: "Row".to_string(),
@@ -419,11 +424,11 @@ mod tests {
                 version_col: Some(2),
             }],
         };
-        Rc::new(RefCell::new(MemoryBackend::new(schema))) as Rc<RefCell<dyn Backend>>
+        Arc::new(Mutex::new(MemoryBackend::new(schema))) as Arc<Mutex<dyn Backend>>
     }
 
-    fn row_table(backend: &Rc<RefCell<dyn Backend>>) -> Table<Row> {
-        Table::new(Rc::clone(backend), "Row", to_values, from_values)
+    fn row_table(backend: &Arc<Mutex<dyn Backend>>) -> Table<Row> {
+        Table::new(Arc::clone(backend), "Row", to_values, from_values)
     }
 
     #[test]
@@ -449,10 +454,10 @@ mod tests {
             version: 0,
         })
         .unwrap();
-        backend.borrow_mut().commit().unwrap();
-        backend.borrow_mut().begin().unwrap();
+        backend.lock().unwrap().commit().unwrap();
+        backend.lock().unwrap().begin().unwrap();
         t.update(1, Some(0), |r| r.qty = 5).unwrap();
-        backend.borrow_mut().rollback().unwrap();
+        backend.lock().unwrap().rollback().unwrap();
         assert_eq!(t.get(1).ok().flatten().map(|r| r.qty), Some(10));
     }
 

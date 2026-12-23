@@ -1029,7 +1029,7 @@ pub fn generate_rules(hir: &HirProgram) -> String {
     // ---- App：持有后端与各实体的表 ----
     out.push_str("pub struct App {\n");
     out.push_str(
-        "    pub backend: std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>,\n",
+        "    pub backend: std::sync::Arc<std::sync::Mutex<dyn crate::runtime::Backend>>,\n",
     );
     for s in &hir.schemas {
         let _ = writeln!(
@@ -1042,12 +1042,12 @@ pub fn generate_rules(hir: &HirProgram) -> String {
     out.push_str("    pub outbox: Vec<crate::runtime::OutboxEvent>,\n");
     out.push_str("}\n\n");
 
-    out.push_str("impl App {\n    pub fn new(backend: std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>) -> Self {\n        App {\n");
-    out.push_str("            backend: std::rc::Rc::clone(&backend),\n");
+    out.push_str("impl App {\n    pub fn new(backend: std::sync::Arc<std::sync::Mutex<dyn crate::runtime::Backend>>) -> Self {\n        App {\n");
+    out.push_str("            backend: std::sync::Arc::clone(&backend),\n");
     for s in &hir.schemas {
         let _ = writeln!(
             out,
-            "            {}: crate::runtime::Table::new(std::rc::Rc::clone(&backend), \"{}\", {}::to_values, {}::from_values),",
+            "            {}: crate::runtime::Table::new(std::sync::Arc::clone(&backend), \"{}\", {}::to_values, {}::from_values),",
             snake(&s.entity),
             s.entity,
             schema_struct_name(&s.entity),
@@ -1122,7 +1122,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     } else {
         let _ = writeln!(out, "pub struct {} {{", ctx_name);
     }
-    out.push_str("    backend: std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>,\n");
+    out.push_str("    backend: std::sync::Arc<std::sync::Mutex<dyn crate::runtime::Backend>>,\n");
     for t in &tables {
         let _ = writeln!(
             out,
@@ -1147,7 +1147,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
         let _ = writeln!(out, "    pub fn new(app: &mut App) -> Self {{");
     }
     let _ = writeln!(out, "        {} {{", ctx_name);
-    out.push_str("            backend: std::rc::Rc::clone(&app.backend),\n");
+    out.push_str("            backend: std::sync::Arc::clone(&app.backend),\n");
     for t in &tables {
         let _ = writeln!(out, "            {}: &mut app.{},", snake(t), snake(t));
     }
@@ -1198,10 +1198,12 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
         out.push_str("        }\n");
         out.push_str("        Ok(())\n    }\n");
     }
-    out.push_str("    pub fn begin(&mut self) { let _ = self.backend.borrow_mut().begin(); }\n");
-    out.push_str("    pub fn commit(&mut self) { let _ = self.backend.borrow_mut().commit(); }\n");
+    out.push_str("    pub fn begin(&mut self) { let _ = self.backend.lock().unwrap().begin(); }\n");
     out.push_str(
-        "    pub fn rollback(&mut self) { let _ = self.backend.borrow_mut().rollback(); }\n",
+        "    pub fn commit(&mut self) { let _ = self.backend.lock().unwrap().commit(); }\n",
+    );
+    out.push_str(
+        "    pub fn rollback(&mut self) { let _ = self.backend.lock().unwrap().rollback(); }\n",
     );
     out.push_str("}\n\n");
 
@@ -1516,18 +1518,10 @@ fn default_value(hir: &HirProgram, ty: &str) -> String {
 }
 
 /// 生成演示入口：构造 App、播种数据、调用每个 rule、打印结果。
-pub fn generate_entry(hir: &HirProgram, db_mode: &str) -> String {
+/// 生成 `seed`：往每张表插一行默认数据（内存后端的演示与自测用）。
+pub fn generate_seed(hir: &HirProgram) -> String {
     let mut out = String::new();
-    out.push_str("pub fn run_demo() {\n");
-    let backend_expr = if db_mode == "sqlite" {
-        "std::rc::Rc::new(std::cell::RefCell::new(crate::runtime_sqlite::SqliteBackend::new(&std::env::var(\"HENG_DB_PATH\").unwrap_or_else(|_| \"heng.db\".to_string()), schema()).unwrap())) as std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>"
-    } else if db_mode == "postgres" {
-        "std::rc::Rc::new(std::cell::RefCell::new(crate::runtime_pg::PgBackend::new(&std::env::var(\"HENG_PG_URL\").unwrap_or_else(|_| \"host=localhost port=55432 user=postgres password=heng dbname=heng\".to_string()), schema()).unwrap())) as std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>"
-    } else {
-        "std::rc::Rc::new(std::cell::RefCell::new(crate::runtime::MemoryBackend::new(schema()))) as std::rc::Rc<std::cell::RefCell<dyn crate::runtime::Backend>>"
-    };
-    let _ = writeln!(out, "    let backend = {};", backend_expr);
-    out.push_str("    let mut app = App::new(backend);\n");
+    out.push_str("pub fn seed(app: &mut App) {\n");
     for s in &hir.schemas {
         let row = schema_struct_name(&s.entity);
         let fields: Vec<String> = s
@@ -1544,7 +1538,24 @@ pub fn generate_entry(hir: &HirProgram, db_mode: &str) -> String {
         );
     }
     // 播种完成后提交，避免后续 rule 的回滚把种子数据也撤销。
-    out.push_str("    let _ = app.backend.borrow_mut().commit();\n");
+    out.push_str("    let _ = app.backend.lock().unwrap().commit();\n");
+    out.push_str("}\n\n");
+    out
+}
+
+pub fn generate_entry(hir: &HirProgram, db_mode: &str) -> String {
+    let mut out = String::new();
+    out.push_str("pub fn run_demo() {\n");
+    let backend_expr = if db_mode == "sqlite" {
+        "std::sync::Arc::new(std::sync::Mutex::new(crate::runtime_sqlite::SqliteBackend::new(&std::env::var(\"HENG_DB_PATH\").unwrap_or_else(|_| \"heng.db\".to_string()), schema()).unwrap())) as std::sync::Arc<std::sync::Mutex<dyn crate::runtime::Backend>>"
+    } else if db_mode == "postgres" {
+        "std::sync::Arc::new(std::sync::Mutex::new(crate::runtime_pg::PgBackend::new(&std::env::var(\"HENG_PG_URL\").unwrap_or_else(|_| \"host=localhost port=55432 user=postgres password=heng dbname=heng\".to_string()), schema()).unwrap())) as std::sync::Arc<std::sync::Mutex<dyn crate::runtime::Backend>>"
+    } else {
+        "std::sync::Arc::new(std::sync::Mutex::new(crate::runtime::MemoryBackend::new(schema()))) as std::sync::Arc<std::sync::Mutex<dyn crate::runtime::Backend>>"
+    };
+    let _ = writeln!(out, "    let backend = {};", backend_expr);
+    out.push_str("    let mut app = App::new(backend);\n");
+    out.push_str("    seed(&mut app);\n");
     for r in &hir.rules {
         let fn_name = snake(&r.name);
         let ctx_name = format!("{}Ctx", pascal_case(&fn_name));
@@ -1644,6 +1655,535 @@ pub fn generate_api_printer(hir: &HirProgram) -> String {
     }
     out.push_str("}\n");
     out
+}
+
+// ---------- HTTP 服务层（service 块） ----------
+
+/// JSON 值类别：决定参数怎么从 HTTP 输入取、结果怎么序列化回 JSON。
+#[derive(Debug, Clone)]
+enum JsonKind {
+    Int,
+    Float,
+    Text,
+    Bool,
+    /// 领域 ID（Rust 侧是 newtype）。
+    Id(String),
+    /// 枚举或状态（Rust 侧是 enum）。
+    Enum(String, Vec<String>),
+    /// schema 行（Rust 侧是结构体）。
+    Row(Vec<(String, JsonKind)>),
+    Option(Box<JsonKind>),
+    Unsupported,
+}
+
+/// 参数来源。
+enum BindSource {
+    /// 路径占位符（索引）。
+    Path(usize),
+    Query,
+    Body,
+}
+
+/// 生成 HTTP 服务层代码（路由表 + 每条路由的处理器 + `Dispatch` 实现）。
+pub fn generate_service(hir: &HirProgram) -> String {
+    let mut out = String::new();
+    if hir.services.is_empty() {
+        return out;
+    }
+    out.push_str("// ---- HTTP 服务（由 service 块生成）----\n\n");
+
+    // 路由表（给人看、给工具看）。
+    out.push_str(
+        "pub struct RouteInfo { pub method: &'static str, pub path: &'static str, pub rule: &'static str }\n",
+    );
+    out.push_str("pub static ROUTES: &[RouteInfo] = &[\n");
+    for s in &hir.services {
+        for r in &s.routes {
+            let _ = writeln!(
+                out,
+                "    RouteInfo {{ method: \"{}\", path: \"{}\", rule: \"{}\" }},",
+                r.method, r.path, r.rule
+            );
+        }
+    }
+    out.push_str("];\n\n");
+
+    // 公共辅助函数。
+    out.push_str(
+        "fn http_bad_request(msg: &str) -> crate::runtime_http::Response {\n    crate::runtime_http::Response::json(400, crate::runtime_http::error_body(\"BadRequest\", msg, None))\n}\n\n",
+    );
+    out.push_str(
+        "fn http_not_found() -> crate::runtime_http::Response {\n    crate::runtime_http::Response::json(404, crate::runtime_http::error_body(\"NotFound\", \"没有匹配的路由\", None))\n}\n\n",
+    );
+    out.push_str(
+        "fn http_refinement_violation(msg: &str) -> crate::runtime_http::Response {\n    crate::runtime_http::Response::json(422, crate::runtime_http::error_body(\"RefinementViolation\", msg, None))\n}\n\n",
+    );
+    out.push_str(
+        "fn http_contract_panic(payload: Box<dyn std::any::Any + Send>) -> crate::runtime_http::Response {\n    let msg = if let Some(s) = payload.downcast_ref::<&str>() {\n        (*s).to_string()\n    } else if let Some(s) = payload.downcast_ref::<String>() {\n        s.clone()\n    } else {\n        \"未知 panic\".to_string()\n    };\n    let status = if msg.contains(\"requires violated\") {\n        422\n    } else if msg.contains(\"check violated\") {\n        409\n    } else {\n        500\n    };\n    crate::runtime_http::Response::json(status, crate::runtime_http::error_body(\"ContractViolation\", &msg, Some(&msg)))\n}\n\n",
+    );
+
+    // 每条路由一个处理器。
+    for s in &hir.services {
+        for r in &s.routes {
+            out.push_str(&generate_route_handler(hir, r));
+        }
+    }
+
+    // Dispatch 实现：方法 + 路径分段匹配。
+    out.push_str("impl crate::runtime_http::Dispatch for App {\n");
+    out.push_str(
+        "    fn dispatch(&mut self, req: &crate::runtime_http::Request) -> crate::runtime_http::Response {\n",
+    );
+    out.push_str(
+        "        let segs: Vec<&str> = req.path.trim_start_matches('/').split('/').collect();\n",
+    );
+    for s in &hir.services {
+        for r in &s.routes {
+            let segments: Vec<&str> = r.path.split('/').skip(1).collect();
+            let mut cond = format!(
+                "req.method == \"{}\" && segs.len() == {}",
+                r.method,
+                segments.len()
+            );
+            for (i, seg) in segments.iter().enumerate() {
+                if !seg.starts_with('{') {
+                    cond.push_str(&format!(" && segs[{}] == \"{}\"", i, seg));
+                }
+            }
+            let mut args = String::from("self, req");
+            for (i, seg) in segments.iter().enumerate() {
+                if seg.starts_with('{') {
+                    args.push_str(&format!(", segs[{}]", i));
+                }
+            }
+            let _ = writeln!(out, "        if {} {{", cond);
+            let _ = writeln!(
+                out,
+                "            return handle_{}({});",
+                snake(&r.rule),
+                args
+            );
+            out.push_str("        }\n");
+        }
+    }
+    out.push_str("        http_not_found()\n    }\n}\n");
+    out
+}
+
+/// 生成一条路由的处理器。
+fn generate_route_handler(hir: &HirProgram, route: &crate::hir::HirRoute) -> String {
+    let mut out = String::new();
+    let rule = match hir.rules.iter().find(|r| r.name == route.rule) {
+        Some(r) => r,
+        None => return out,
+    };
+    let fn_name = snake(&route.rule);
+    let ctx_name = format!("{}Ctx", pascal_case(&fn_name));
+
+    // 路径参数按下标编号。
+    let mut path_index = 0usize;
+    let mut path_params: Vec<(String, usize)> = Vec::new();
+    for seg in route.path.split('/').skip(1) {
+        if seg.starts_with('{') && seg.ends_with('}') {
+            path_params.push((seg[1..seg.len() - 1].to_string(), path_index));
+            path_index += 1;
+        }
+    }
+
+    // 处理器签名。
+    let mut sig = format!(
+        "fn handle_{}(app: &mut App, req: &crate::runtime_http::Request",
+        fn_name
+    );
+    for (_, idx) in &path_params {
+        let _ = write!(sig, ", p{}: &str", idx);
+    }
+    sig.push_str(") -> crate::runtime_http::Response {\n");
+    out.push_str(&sig);
+
+    // 请求体（只有 body 参数才需要）。
+    let needs_body = route
+        .bindings
+        .iter()
+        .any(|b| b.source == crate::ast::BindingSource::Body);
+    if needs_body {
+        out.push_str("    let body_obj: &crate::runtime_http::Json = &match crate::runtime_http::parse_json(&String::from_utf8_lossy(&req.body)) {\n");
+        out.push_str("        Ok(v) => v,\n");
+        out.push_str("        Err(e) => return http_bad_request(&format!(\"请求体不是合法 JSON: {}\", e)),\n");
+        out.push_str("    };\n");
+        out.push_str("    if body_obj.as_obj().is_none() {\n");
+        out.push_str("        return http_bad_request(\"请求体必须是 JSON 对象\");\n    }\n");
+    }
+
+    // 参数绑定与转换。
+    for p in &rule.params {
+        let kind = json_kind_of(hir, &p.ty);
+        let rust_ty = rust_type_name(hir, &p.ty);
+        // 来源：路径占位符 > 显式绑定。
+        let source = match path_params.iter().find(|(n, _)| n == &p.name) {
+            Some((_, idx)) => BindSource::Path(*idx),
+            None => match route.bindings.iter().find(|b| b.name == p.name) {
+                Some(b) => match b.source {
+                    crate::ast::BindingSource::Path => {
+                        // 显式 path 绑定但路径里没有占位符：取不到值。
+                        let _ = writeln!(
+                            out,
+                            "    return http_bad_request(\"路径里没有占位符 '{}'\");",
+                            p.name
+                        );
+                        continue;
+                    }
+                    crate::ast::BindingSource::Query => BindSource::Query,
+                    crate::ast::BindingSource::Body => BindSource::Body,
+                },
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "    return http_bad_request(\"参数 '{}' 没有绑定来源\");",
+                        p.name
+                    );
+                    continue;
+                }
+            },
+        };
+        let json_expr = gen_source_expr(hir, &kind, &source, &p.name);
+        let conv = gen_convert_expr(hir, &kind, &json_expr, &p.name);
+        let _ = writeln!(out, "    let {}: {} = match {} {{", p.name, rust_ty, conv);
+        out.push_str("        Ok(v) => v,\n");
+        out.push_str("        Err(e) => return http_bad_request(&e),\n    };\n");
+        // 取值域（精炼类型）是契约的一部分：HTTP 边界必须校验。
+        if let Some((min, max)) = refinement_bounds(hir, &p.ty) {
+            let mut cond = String::new();
+            if let Some(m) = min {
+                let _ = write!(cond, "{} < {}", p.name, m);
+            }
+            if let Some(x) = max {
+                if !cond.is_empty() {
+                    cond.push_str(" || ");
+                }
+                let _ = write!(cond, "{} > {}", p.name, x);
+            }
+            if !cond.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    if {} {{ return http_refinement_violation(\"参数 '{}' 违反类型取值域\"); }}",
+                    cond, p.name
+                );
+            }
+        }
+    }
+
+    // 调用 rule（捕获契约违约的 panic）。
+    let args: Vec<String> = rule.params.iter().map(|p| p.name.clone()).collect();
+    let _ = writeln!(
+        out,
+        "    let outcome = {{\n        let mut ctx = {}::new(app);\n        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {}(&mut ctx{})))\n    }};",
+        ctx_name,
+        fn_name,
+        if args.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", args.join(", "))
+        }
+    );
+
+    // 结果处理。
+    let (ok_type, err_type) = result_types(&rule.return_type);
+    match (ok_type, err_type) {
+        (Some(ok), Some(err)) => {
+            let kind = json_kind_of(hir, &ok);
+            let json_expr = gen_json_value_expr(hir, &kind, "value");
+            let _ = writeln!(
+                out,
+                "    match outcome {{\n        Ok(Ok(value)) => crate::runtime_http::Response::json(200, crate::runtime_http::json_to_string(&{})),\n        Ok(Err(err)) => {{",
+                json_expr
+            );
+            out.push_str(&gen_error_mapping(hir, route, &err));
+            out.push_str(
+                "            crate::runtime_http::Response::json(status, crate::runtime_http::error_body(code, \"rule 返回错误\", None))\n        }\n        Err(payload) => http_contract_panic(payload),\n    }\n",
+            );
+        }
+        (Some(ok), None) => {
+            let kind = json_kind_of(hir, &ok);
+            let json_expr = gen_json_value_expr(hir, &kind, "value");
+            let _ = writeln!(
+                out,
+                "    match outcome {{\n        Ok(value) => crate::runtime_http::Response::json(200, crate::runtime_http::json_to_string(&{})),\n        Err(payload) => http_contract_panic(payload),\n    }}\n",
+                json_expr
+            );
+        }
+        (None, None) => {
+            out.push_str(
+                "    match outcome {\n        Ok(()) => crate::runtime_http::Response::json(200, crate::runtime_http::json_to_string(&crate::runtime_http::Json::Null)),\n        Err(payload) => http_contract_panic(payload),\n    }\n",
+            );
+        }
+        (None, Some(err)) => {
+            out.push_str(
+                "    match outcome {\n        Ok(()) => crate::runtime_http::Response::json(200, crate::runtime_http::json_to_string(&crate::runtime_http::Json::Null)),\n        Ok(Err(err)) => {\n",
+            );
+            out.push_str(&gen_error_mapping(hir, route, &err));
+            out.push_str(
+                "            crate::runtime_http::Response::json(status, crate::runtime_http::error_body(code, \"rule 返回错误\", None))\n        }\n        Err(payload) => http_contract_panic(payload),\n    }\n",
+            );
+        }
+    }
+    out.push_str("}\n\n");
+    out
+}
+
+/// 错误枚举 → (状态码, 错误码) 的匹配。
+fn gen_error_mapping(hir: &HirProgram, route: &crate::hir::HirRoute, err: &str) -> String {
+    let mut out = String::new();
+    match hir.enums.iter().find(|e| e.name == err) {
+        Some(e) => {
+            out.push_str("            let (status, code) = match err {\n");
+            for v in &e.variants {
+                let status = route
+                    .errors
+                    .iter()
+                    .find(|m| m.variant == *v)
+                    .map(|m| m.status)
+                    .unwrap_or(500);
+                let _ = writeln!(
+                    out,
+                    "                {}::{} => ({} as u16, \"{}\"),",
+                    err, v, status, v
+                );
+            }
+            out.push_str("            };\n");
+        }
+        None => {
+            out.push_str("            let _ = err;\n");
+            out.push_str("            let (status, code): (u16, &str) = (500, \"Error\");\n");
+        }
+    }
+    out
+}
+
+/// rule 返回类型 → (Ok 类型, 错误类型)。
+fn result_types(return_type: &Option<String>) -> (Option<String>, Option<String>) {
+    let text = match return_type {
+        Some(t) => t.trim(),
+        None => return (None, None),
+    };
+    let inner = match text
+        .strip_prefix("Result<")
+        .and_then(|s| s.strip_suffix('>'))
+    {
+        Some(i) => i,
+        None => return (None, None),
+    };
+    match inner.split_once(',') {
+        Some((ok, err)) => (Some(ok.trim().to_string()), Some(err.trim().to_string())),
+        None => (None, None),
+    }
+}
+
+/// Heng 类型 → JSON 类别（按 **Rust 侧**类型判定，保证与 rule 签名一致）。
+fn json_kind_of(hir: &HirProgram, ty: &str) -> JsonKind {
+    let rust = rust_type_name(hir, ty);
+    match rust.as_str() {
+        "i64" | "u64" => JsonKind::Int,
+        "f64" => JsonKind::Float,
+        "String" => JsonKind::Text,
+        "bool" => JsonKind::Bool,
+        _ => {
+            if let Some(inner) = rust
+                .strip_prefix("Option<")
+                .and_then(|s| s.strip_suffix('>'))
+            {
+                return JsonKind::Option(Box::new(json_kind_of_rust(hir, inner)));
+            }
+            json_kind_of_rust(hir, &rust)
+        }
+    }
+}
+
+/// Rust 类型名 → JSON 类别。
+fn json_kind_of_rust(hir: &HirProgram, rust: &str) -> JsonKind {
+    if let Some(decl) = hir.types.iter().find(|x| x.name == rust) {
+        return match &decl.kind {
+            crate::hir::HirTypeKind::Alias { target } => json_kind_of(hir, target),
+            crate::hir::HirTypeKind::Id { .. } => JsonKind::Id(rust.to_string()),
+            crate::hir::HirTypeKind::Int { .. } | crate::hir::HirTypeKind::Decimal { .. } => {
+                JsonKind::Int
+            }
+        };
+    }
+    if let Some(e) = hir.enums.iter().find(|e| e.name == rust) {
+        return JsonKind::Enum(rust.to_string(), e.variants.clone());
+    }
+    if let Some(s) = hir.states.iter().find(|s| s.name == rust) {
+        return JsonKind::Enum(rust.to_string(), s.variants.clone());
+    }
+    if let Some(sc) = hir
+        .schemas
+        .iter()
+        .find(|s| schema_struct_name(&s.entity) == rust)
+    {
+        let fields = sc
+            .fields
+            .iter()
+            .map(|f| (f.name.clone(), json_kind_of(hir, &f.ty)))
+            .collect();
+        return JsonKind::Row(fields);
+    }
+    JsonKind::Unsupported
+}
+
+/// 类型的取值域（别名解析后的 min/max）。
+fn refinement_bounds(hir: &HirProgram, ty: &str) -> Option<(Option<i64>, Option<i64>)> {
+    let mut name = ty.trim().to_string();
+    for _ in 0..16 {
+        let decl = hir.types.iter().find(|x| x.name == name)?;
+        match &decl.kind {
+            crate::hir::HirTypeKind::Alias { target } => name = target.clone(),
+            crate::hir::HirTypeKind::Int { min, max } => return Some((*min, *max)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// 取参来源的 JSON 表达式（`&Json`）。
+fn gen_source_expr(_hir: &HirProgram, kind: &JsonKind, source: &BindSource, param: &str) -> String {
+    match source {
+        BindSource::Path(idx) => {
+            let raw = format!("p{}", idx);
+            gen_raw_source_expr(kind, &raw, param)
+        }
+        BindSource::Query => {
+            let inner = gen_raw_source_expr(kind, "v", param);
+            format!(
+                "match req.query_param(\"{}\") {{ Some(v) => {}, None => return http_bad_request(\"缺少查询参数 '{}'\") }}",
+                param, inner, param
+            )
+        }
+        BindSource::Body => format!(
+            "match body_obj.get(\"{}\") {{ Some(v) => v, None => return http_bad_request(\"缺少参数 '{}'\") }}",
+            param, param
+        ),
+    }
+}
+
+/// 原始字符串 → JSON 表达式。
+fn gen_raw_source_expr(kind: &JsonKind, raw: &str, param: &str) -> String {
+    match kind {
+        JsonKind::Int => format!(
+            "&match {}.parse::<i64>() {{ Ok(n) => crate::runtime_http::Json::Int(n), Err(_) => return http_bad_request(\"参数 '{}' 不是整数\") }}",
+            raw, param
+        ),
+        JsonKind::Float => format!(
+            "&match {}.parse::<f64>() {{ Ok(n) => crate::runtime_http::Json::Float(n), Err(_) => return http_bad_request(\"参数 '{}' 不是数字\") }}",
+            raw, param
+        ),
+        JsonKind::Bool => format!(
+            "&match {} {{ \"true\" => crate::runtime_http::Json::Bool(true), \"false\" => crate::runtime_http::Json::Bool(false), _ => return http_bad_request(\"参数 '{}' 不是布尔值\") }}",
+            raw, param
+        ),
+        JsonKind::Text | JsonKind::Id(_) | JsonKind::Enum(_, _) => format!(
+            "&crate::runtime_http::Json::Str({}.to_string())",
+            raw
+        ),
+        JsonKind::Option(inner) => format!(
+            "if {}.is_empty() {{ &crate::runtime_http::Json::Null }} else {{ {} }}",
+            raw,
+            gen_raw_source_expr(inner, raw, param)
+        ),
+        _ => format!(
+            "&crate::runtime_http::Json::Null /* 参数 '{}' 类型不支持绑定 */",
+            param
+        ),
+    }
+}
+
+/// JSON 值 → 目标类型的转换表达式（`Result<T, String>`）。
+fn gen_convert_expr(hir: &HirProgram, kind: &JsonKind, expr: &str, param: &str) -> String {
+    let _ = hir;
+    match kind {
+        JsonKind::Int => format!(
+            "match {} {{ crate::runtime_http::Json::Int(n) => Ok(*n), _ => Err(\"参数 '{}' 需要整数\".to_string()) }}",
+            expr, param
+        ),
+        JsonKind::Float => format!(
+            "match {} {{ crate::runtime_http::Json::Float(n) => Ok(*n), _ => Err(\"参数 '{}' 需要数字\".to_string()) }}",
+            expr, param
+        ),
+        JsonKind::Text => format!(
+            "match {} {{ crate::runtime_http::Json::Str(s) => Ok(s.clone()), _ => Err(\"参数 '{}' 需要字符串\".to_string()) }}",
+            expr, param
+        ),
+        JsonKind::Bool => format!(
+            "match {} {{ crate::runtime_http::Json::Bool(b) => Ok(*b), _ => Err(\"参数 '{}' 需要布尔值\".to_string()) }}",
+            expr, param
+        ),
+        JsonKind::Id(name) => format!(
+            "match {} {{ crate::runtime_http::Json::Str(s) => match s.parse::<u64>() {{ Ok(v) => Ok({}::new(v)), Err(_) => Err(\"参数 '{}' 不是合法 ID\".to_string()) }}, _ => Err(\"参数 '{}' 需要字符串形式的 ID\".to_string()) }}",
+            expr, name, param, param
+        ),
+        JsonKind::Enum(name, variants) => {
+            let mut arms = String::new();
+            for v in variants {
+                let _ = write!(arms, "\"{}\" => Ok({}::{}), ", v, name, v);
+            }
+            format!(
+                "match {} {{ crate::runtime_http::Json::Str(s) => match s.as_str() {{ {} _ => Err(\"参数 '{}' 不是合法取值\".to_string()) }}, _ => Err(\"参数 '{}' 需要字符串\".to_string()) }}",
+                expr, arms, param, param
+            )
+        }
+        JsonKind::Option(inner) => {
+            let inner_conv = gen_convert_expr(hir, inner, "other", param);
+            format!(
+                "match {} {{ crate::runtime_http::Json::Null => Ok(None), other => Ok(Some(match {} {{ Ok(v) => v, Err(e) => return http_bad_request(&e) }})) }}",
+                expr, inner_conv
+            )
+        }
+        JsonKind::Row(_) => format!(
+            "Err(\"参数 '{}' 的类型不能从 HTTP 绑定\".to_string())",
+            param
+        ),
+        JsonKind::Unsupported => format!(
+            "Err(\"参数 '{}' 的类型不能从 HTTP 绑定\".to_string())",
+            param
+        ),
+    }
+}
+
+/// Rust 值 → JSON 表达式。
+fn gen_json_value_expr(hir: &HirProgram, kind: &JsonKind, value: &str) -> String {
+    let _ = hir;
+    match kind {
+        JsonKind::Int => format!("crate::runtime_http::Json::Int({} as i64)", value),
+        JsonKind::Float => format!("crate::runtime_http::Json::Float({} as f64)", value),
+        JsonKind::Text => format!("crate::runtime_http::Json::Str({}.clone())", value),
+        JsonKind::Bool => format!("crate::runtime_http::Json::Bool({})", value),
+        JsonKind::Id(_) => format!(
+            "crate::runtime_http::Json::Str({}.get().to_string())",
+            value
+        ),
+        JsonKind::Enum(_, _) => format!(
+            "crate::runtime_http::Json::Str(format!(\"{{:?}}\", {}))",
+            value
+        ),
+        JsonKind::Option(inner) => format!(
+            "match {} {{ Some(v) => {}, None => crate::runtime_http::Json::Null }}",
+            value,
+            gen_json_value_expr(hir, inner, "v")
+        ),
+        JsonKind::Row(fields) => {
+            let mut items = String::new();
+            for (name, fkind) in fields {
+                let _ = write!(
+                    items,
+                    "(\"{}\".to_string(), {}), ",
+                    name,
+                    gen_json_value_expr(hir, fkind, &format!("{}.{}", value, name))
+                );
+            }
+            format!("crate::runtime_http::Json::Obj(vec![{}])", items)
+        }
+        JsonKind::Unsupported => "crate::runtime_http::Json::Null".to_string(),
+    }
 }
 
 #[cfg(test)]

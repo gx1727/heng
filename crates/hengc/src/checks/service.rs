@@ -291,6 +291,18 @@ fn check_bindings(
                 }
             }
         }
+        // 路径绑定必须在路径模板里有同名占位符。
+        if b.source == BindingSource::Path && !route.path_params.contains(&b.name) {
+            diags.push(Diagnostic::error(
+                codes::E603_PARAM_BINDING_INVALID,
+                rule_name.clone(),
+                route.line,
+                format!(
+                    "路径绑定 '{}' 在路径 '{}' 里没有对应占位符 {{{}}}",
+                    b.name, route.path, b.name
+                ),
+            ));
+        }
     }
 
     // 每个 rule 参数都要有且只有一个来源。

@@ -35,10 +35,10 @@ pub fn generate_tests_for_missing(
     out.push_str("// 由 hengc spec test --fill 自动生成（只补未覆盖的契约）。\n");
     out.push_str("use heng_app::app::*;\n\n");
     out.push_str(
-        "fn make_backend() -> std::rc::Rc<std::cell::RefCell<dyn heng_app::runtime::Backend>> {\n",
+        "fn make_backend() -> std::sync::Arc<std::sync::Mutex<dyn heng_app::runtime::Backend>> {\n",
     );
     out.push_str(
-        "    std::rc::Rc::new(std::cell::RefCell::new(heng_app::runtime::MemoryBackend::new(heng_app::app::schema())))\n        as std::rc::Rc<std::cell::RefCell<dyn heng_app::runtime::Backend>>\n}\n\n",
+        "    std::sync::Arc::new(std::sync::Mutex::new(heng_app::runtime::MemoryBackend::new(heng_app::app::schema())))\n        as std::sync::Arc<std::sync::Mutex<dyn heng_app::runtime::Backend>>\n}\n\n",
     );
 
     for r in &hir.rules {
@@ -159,10 +159,10 @@ pub fn generate_spec_tests_inner(hir: &HirProgram, with_props: bool) -> String {
     out.push_str("// 由 hengc spec test 自动生成，请勿手工修改。\n");
     out.push_str("use heng_app::app::*;\n\n");
     out.push_str(
-        "fn make_backend() -> std::rc::Rc<std::cell::RefCell<dyn heng_app::runtime::Backend>> {\n",
+        "fn make_backend() -> std::sync::Arc<std::sync::Mutex<dyn heng_app::runtime::Backend>> {\n",
     );
     out.push_str(
-        "    std::rc::Rc::new(std::cell::RefCell::new(heng_app::runtime::MemoryBackend::new(heng_app::app::schema())))\n        as std::rc::Rc<std::cell::RefCell<dyn heng_app::runtime::Backend>>\n}\n\n",
+        "    std::sync::Arc::new(std::sync::Mutex::new(heng_app::runtime::MemoryBackend::new(heng_app::app::schema())))\n        as std::sync::Arc<std::sync::Mutex<dyn heng_app::runtime::Backend>>\n}\n\n",
     );
     for r in &hir.rules {
         out.push_str(&tests_for_rule(hir, r));
@@ -205,11 +205,11 @@ fn property_tests_for_rule(hir: &HirProgram, r: &HirRule) -> String {
 ",
     );
     out.push_str(
-        "    fn make_backend() -> std::rc::Rc<std::cell::RefCell<dyn heng_app::runtime::Backend>> {
+        "    fn make_backend() -> std::sync::Arc<std::sync::Mutex<dyn heng_app::runtime::Backend>> {
 ",
     );
-    out.push_str("        std::rc::Rc::new(std::cell::RefCell::new(heng_app::runtime::MemoryBackend::new(heng_app::app::schema())))
-            as std::rc::Rc<std::cell::RefCell<dyn heng_app::runtime::Backend>>
+    out.push_str("        std::sync::Arc::new(std::sync::Mutex::new(heng_app::runtime::MemoryBackend::new(heng_app::app::schema())))
+            as std::sync::Arc<std::sync::Mutex<dyn heng_app::runtime::Backend>>
     }
 
 ");

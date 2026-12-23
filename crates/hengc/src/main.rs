@@ -392,7 +392,26 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     mode
                 ));
             }
-            run_build(&source_files, Path::new(&dir), &mode)
+            let (package_name, entry, custom_main) = match project {
+                Some(p) => {
+                    let custom = p.root.join("custom_main.rs");
+                    let custom = if custom.is_file() { Some(custom) } else { None };
+                    (p.name.clone(), p.entry, custom)
+                }
+                None => (
+                    "heng_app".to_string(),
+                    hengc::project::EntryMode::Demo,
+                    None,
+                ),
+            };
+            run_build(
+                &source_files,
+                Path::new(&dir),
+                &mode,
+                &package_name,
+                entry,
+                custom_main.as_deref(),
+            )
         }
         other => Err(format!(
             "未知子命令 '{}'，仅支持 check、contract、coverage、build 与 new",
@@ -715,34 +734,31 @@ fn run_contract(paths: &[PathBuf], format: Format) -> Result<ExitCode, String> {
 
 const DEFAULT_OUT_DIR: &str = "heng-out";
 
-const PROJECT_CARGO_TOML: &str = r#"[package]
-name = "heng_app"
-version = "0.1.0"
-edition = "2021"
-"#;
+/// 生成项目的 `Cargo.toml`（包名来自工程清单）。
+fn project_cargo_toml(name: &str, db_mode: &str) -> String {
+    let mut out = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        name
+    );
+    match db_mode {
+        "sqlite" => out.push_str(
+            "\n[dependencies]\nrusqlite = { version = \"0.40\", features = [\"bundled\"] }\n",
+        ),
+        "postgres" => out.push_str("\n[dependencies]\npostgres = \"0.19\"\n"),
+        _ => {}
+    }
+    out
+}
 
-const PROJECT_CARGO_TOML_PG: &str = r#"[package]
-name = "heng_app"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-postgres = "0.19"
-"#;
-
-const PROJECT_CARGO_TOML_SQLITE: &str = r#"[package]
-name = "heng_app"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-rusqlite = { version = "0.40", features = ["bundled"] }
-"#;
+/// 包名 → Rust crate 名（`-` 换成 `_`）。
+fn crate_name_of(name: &str) -> String {
+    name.replace('-', "_")
+}
 
 /// 生成项目的 `src/lib.rs`（供集成测试 `use heng_app::app::*`）。
 fn project_lib_rs(db_mode: &str) -> String {
     let mut out = String::from(
-        "#![allow(dead_code, unused_variables, unused_mut)]\n\npub mod app;\npub mod runtime;\n",
+        "#![allow(dead_code, unused_variables, unused_mut)]\n\npub mod app;\npub mod runtime;\npub mod runtime_http;\n",
     );
     if db_mode == "sqlite" {
         out.push_str("pub mod runtime_sqlite;\n");
@@ -754,15 +770,53 @@ fn project_lib_rs(db_mode: &str) -> String {
 }
 
 /// 生成项目的 `src/main.rs`。
-fn project_main_rs(db_mode: &str) -> String {
-    let _ = db_mode;
-    String::from(
-        "#![allow(dead_code, unused_variables, unused_mut)]\n\nuse heng_app::app;\n\nfn main() {\n    app::print_api();\n    app::run_demo();\n}\n",
+///
+/// `entry = "auto"` 且工程里有 `service` 块时启动 HTTP 服务；否则走演示入口。
+fn project_main_rs(crate_name: &str, db_mode: &str, serve: bool) -> String {
+    if !serve {
+        return format!(
+            "#![allow(dead_code, unused_variables, unused_mut)]\n\nuse {lib}::app;\n\nfn main() {{\n    app::print_api();\n    app::run_demo();\n}}\n",
+            lib = crate_name
+        );
+    }
+    let backend = match db_mode {
+        "sqlite" => format!(
+            "std::sync::Arc::new(std::sync::Mutex::new({lib}::runtime_sqlite::SqliteBackend::new(&std::env::var(\"HENG_DB_PATH\").unwrap_or_else(|_| \"heng.db\".to_string()), {lib}::app::schema()).unwrap())) as std::sync::Arc<std::sync::Mutex<dyn {lib}::runtime::Backend>>",
+            lib = crate_name
+        ),
+        "postgres" => format!(
+            "std::sync::Arc::new(std::sync::Mutex::new({lib}::runtime_pg::PgBackend::new(&std::env::var(\"HENG_PG_URL\").unwrap_or_else(|_| \"host=localhost port=55432 user=postgres password=heng dbname=heng\".to_string()), {lib}::app::schema()).unwrap())) as std::sync::Arc<std::sync::Mutex<dyn {lib}::runtime::Backend>>",
+            lib = crate_name
+        ),
+        _ => format!(
+            "std::sync::Arc::new(std::sync::Mutex::new({lib}::runtime::MemoryBackend::new({lib}::app::schema()))) as std::sync::Arc<std::sync::Mutex<dyn {lib}::runtime::Backend>>",
+            lib = crate_name
+        ),
+    };
+    // 内存后端没有既有数据，播种一行默认数据，服务开箱可用；
+    // 持久化后端的数据由数据库提供，不播种。
+    let seed = if db_mode == "memory" {
+        "app::seed(&mut application);"
+    } else {
+        ""
+    };
+    format!(
+        "#![allow(dead_code, unused_variables, unused_mut)]\n\nuse {lib}::app;\nuse {lib}::runtime_http;\n\nfn main() {{\n    let host = std::env::var(\"HENG_HOST\").unwrap_or_else(|_| \"127.0.0.1\".to_string());\n    let port: u16 = std::env::var(\"HENG_PORT\").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);\n    let backend = {backend};\n    let mut application = app::App::new(backend);\n    {seed}\n    let listener = runtime_http::bind(&host, port).expect(\"绑定端口失败\");\n    println!(\"listening on {{}}\", listener.local_addr().map(|a| a.to_string()).unwrap_or_default());\n    runtime_http::serve_listener(application, listener).expect(\"服务启动失败\");\n}}\n",
+        lib = crate_name,
+        backend = backend,
+        seed = seed
     )
 }
 
 /// `hengc build`：生成 cargo 项目并编译，产出原生可执行文件。
-fn run_build(paths: &[PathBuf], out_dir: &Path, db_mode: &str) -> Result<ExitCode, String> {
+fn run_build(
+    paths: &[PathBuf],
+    out_dir: &Path,
+    db_mode: &str,
+    package_name: &str,
+    entry: hengc::project::EntryMode,
+    custom_main: Option<&Path>,
+) -> Result<ExitCode, String> {
     let programs = load_programs(paths)?;
     let mut hir = hengc::hir::HirProgram::default();
     for ast in &programs {
@@ -772,25 +826,49 @@ fn run_build(paths: &[PathBuf], out_dir: &Path, db_mode: &str) -> Result<ExitCod
         hir.states.extend(h.states);
         hir.enums.extend(h.enums);
         hir.rules.extend(h.rules);
+        hir.services.extend(h.services);
     }
     let code = hengc::codegen::generate_types(&hir);
     let printer = hengc::codegen::generate_api_printer(&hir);
     let rules = hengc::codegen::generate_rules(&hir);
     let converters = hengc::codegen::generate_converters(&hir);
     let schema_desc = hengc::codegen::generate_schema_desc(&hir);
-    let entry = hengc::codegen::generate_entry(&hir, db_mode);
+    let demo_entry = hengc::codegen::generate_entry(&hir, db_mode);
+    let seed = hengc::codegen::generate_seed(&hir);
+    let service = hengc::codegen::generate_service(&hir);
+
+    // `service` 声明有错时不生成代码：否则会生成编译不过的 Rust，报错难懂。
+    let service_diags = hengc::checks::service::check_service(&hir);
+    let service_errors: Vec<&hengc::diagnostic::Diagnostic> = service_diags
+        .iter()
+        .filter(|d| d.severity == hengc::diagnostic::Severity::Error)
+        .collect();
+    if !service_errors.is_empty() {
+        for d in &service_errors {
+            println!(
+                "[line {}] [{}] {} ({}): {}",
+                d.line,
+                d.severity.as_str(),
+                d.code,
+                d.rule,
+                d.message
+            );
+        }
+        return Ok(ExitCode::from(1));
+    }
 
     // 写出 cargo 项目（零外部依赖，因此 cargo build 完全离线可用）。
     std::fs::create_dir_all(out_dir.join("src")).map_err(|e| e.to_string())?;
-    let cargo_toml = match db_mode {
-        "sqlite" => PROJECT_CARGO_TOML_SQLITE,
-        "postgres" => PROJECT_CARGO_TOML_PG,
-        _ => PROJECT_CARGO_TOML,
-    };
+    let cargo_toml = project_cargo_toml(package_name, db_mode);
     std::fs::write(out_dir.join("Cargo.toml"), cargo_toml).map_err(|e| e.to_string())?;
     std::fs::write(
         out_dir.join("src/runtime.rs"),
         hengc::codegen::RUNTIME_SOURCE,
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        out_dir.join("src/runtime_http.rs"),
+        hengc::codegen::HTTP_SOURCE,
     )
     .map_err(|e| e.to_string())?;
     if db_mode == "sqlite" {
@@ -810,15 +888,34 @@ fn run_build(paths: &[PathBuf], out_dir: &Path, db_mode: &str) -> Result<ExitCod
     std::fs::write(
         out_dir.join("src/app.rs"),
         format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
-            code, converters, schema_desc, printer, rules, entry
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            code, converters, schema_desc, printer, rules, seed, demo_entry, service
         ),
     )
     .map_err(|e| e.to_string())?;
     std::fs::write(out_dir.join("src/lib.rs"), project_lib_rs(db_mode))
         .map_err(|e| e.to_string())?;
-    std::fs::write(out_dir.join("src/main.rs"), project_main_rs(db_mode))
+    let crate_name = crate_name_of(package_name);
+    let has_service = !hir.services.is_empty();
+    let serve = match entry {
+        hengc::project::EntryMode::Auto => has_service,
+        hengc::project::EntryMode::Demo => false,
+        hengc::project::EntryMode::Custom => false,
+    };
+    if entry == hengc::project::EntryMode::Custom {
+        // 逃生舱：用户手写的 main.rs 原样复制（不受契约保护）。
+        let custom = custom_main
+            .ok_or_else(|| "entry = \"custom\" 需要项目里的 custom_main.rs".to_string())?;
+        let text = std::fs::read_to_string(custom)
+            .map_err(|e| format!("读取 {} 失败: {}", custom.display(), e))?;
+        std::fs::write(out_dir.join("src/main.rs"), text).map_err(|e| e.to_string())?;
+    } else {
+        std::fs::write(
+            out_dir.join("src/main.rs"),
+            project_main_rs(&crate_name, db_mode, serve),
+        )
         .map_err(|e| e.to_string())?;
+    }
 
     // 编译。
     let manifest = out_dir.join("Cargo.toml");
@@ -828,7 +925,9 @@ fn run_build(paths: &[PathBuf], out_dir: &Path, db_mode: &str) -> Result<ExitCod
     }
     println!(
         "构建完成: {}",
-        out_dir.join("target/debug/heng_app").display()
+        out_dir
+            .join(format!("target/debug/{}", crate_name))
+            .display()
     );
     Ok(ExitCode::from(0))
 }
