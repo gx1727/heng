@@ -44,3 +44,43 @@ fn malformed_import_does_not_hang_or_panic() {
     let a = ast("import ;\ntype Qty = Int;\n");
     assert_eq!(a.types.len(), 1);
 }
+
+#[test]
+fn parses_import_alias() {
+    let a = ast("import models as m;\ntype Q = Int;\n");
+    assert_eq!(a.imports.len(), 1);
+    assert_eq!(a.imports[0].name, "models");
+    assert_eq!(a.imports[0].alias.as_deref(), Some("m"));
+    let b = ast("import models;\n");
+    assert_eq!(b.imports[0].alias, None);
+}
+
+#[test]
+fn qualified_type_text_is_kept_whole() {
+    let a = ast(r#"
+        pub type Money = Int;
+        pub schema { Sku { id: Int; } }
+        function F(q: m.Qty, r: Option<m.Qty>): Result<m.Money, m.Err> {
+          impl { let x: m.Qty = q; return Ok(x); }
+        }
+        "#);
+    let f = &a.functions[0];
+    assert_eq!(f.params[0].ty, "m.Qty");
+    assert_eq!(f.params[1].ty, "Option<m.Qty>");
+    assert_eq!(f.return_type.as_deref(), Some("Result<m.Money, m.Err>"));
+}
+
+#[test]
+fn qualified_type_in_id_and_service_binding() {
+    let a =
+        ast("type SkuId = Id<m.Sku>;\nservice S { route GET /x -> m.Rule { path id: m.SkuId; } }");
+    assert_eq!(a.types.len(), 1);
+    let b = a.services[0].routes[0].bindings[0].clone();
+    assert_eq!(b.ty, "m.SkuId");
+}
+
+#[test]
+fn qualified_route_rule_is_kept() {
+    let a = ast("service S { route GET /x -> m.Rule; }");
+    assert_eq!(a.services[0].routes[0].rule, "m.Rule");
+}

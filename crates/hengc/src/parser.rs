@@ -37,11 +37,22 @@ impl Parser {
                             let line = self.peek().line;
                             self.bump();
                             if let Some((module, _)) = self.expect_ident() {
+                                // 可选 `as <别名>`。
+                                let mut alias = None;
+                                if self.at_ident("as") {
+                                    self.bump();
+                                    if let Some((a, _)) = self.expect_ident() {
+                                        alias = Some(a);
+                                    }
+                                }
                                 if matches!(self.peek().kind, TokenKind::Semi) {
                                     self.bump();
                                 }
-                                ast.imports
-                                    .push(crate::ast::ImportDecl { name: module, line });
+                                ast.imports.push(crate::ast::ImportDecl {
+                                    name: module,
+                                    alias,
+                                    line,
+                                });
                             }
                         }
                         "pub" => {
@@ -563,8 +574,7 @@ impl Parser {
         let mut response = None;
         if matches!(self.peek().kind, TokenKind::Arrow) {
             self.bump();
-            let (r, _) = self.expect_ident()?;
-            rule = r;
+            rule = self.read_qualified_ident()?;
         }
         if self.at_ident("as") {
             self.bump();
@@ -705,8 +715,7 @@ impl Parser {
 
     /// 收集类型引用：`Int`、`Id<Order>`、`Option<Int>`。
     fn parse_type_ref(&mut self) -> Option<String> {
-        let (name, _) = self.expect_ident()?;
-        let mut out = name;
+        let mut out = self.read_qualified_ident()?;
         if matches!(self.peek().kind, TokenKind::Lt) {
             self.bump();
             out.push('<');
@@ -724,10 +733,10 @@ impl Parser {
                         self.bump();
                         out.push('>');
                     }
-                    TokenKind::Ident(ref s) => {
-                        let s = s.clone();
-                        self.bump();
-                        out.push_str(&s);
+                    TokenKind::Ident(_) => {
+                        if let Some(seg) = self.read_qualified_ident() {
+                            out.push_str(&seg);
+                        }
                     }
                     TokenKind::Comma => {
                         self.bump();
@@ -1452,12 +1461,27 @@ impl Parser {
     }
 
     /// 读取类型文本，支持 `Option<Sku>`、`Result<A, B>`、`Id<Sku>` 等。
+    /// 读一个可能带模块限定的标识符：`Qty` 或 `m.Qty`。
+    fn read_qualified_ident(&mut self) -> Option<String> {
+        let (mut out, _) = self.expect_ident()?;
+        while matches!(self.peek().kind, TokenKind::Dot)
+            && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+        {
+            self.bump(); // `.`
+            let (seg, _) = self.expect_ident()?;
+            out.push('.');
+            out.push_str(&seg);
+        }
+        Some(out)
+    }
+
     fn read_type_text(&mut self) -> String {
         let mut text = String::new();
-        if let TokenKind::Ident(s) = &self.peek().kind {
-            let s = s.clone();
-            self.bump();
-            text.push_str(&s);
+        if matches!(self.peek().kind, TokenKind::Ident(_)) {
+            match self.read_qualified_ident() {
+                Some(s) => text.push_str(&s),
+                None => return text,
+            }
             if !matches!(self.peek().kind, TokenKind::Lt) {
                 return text;
             }
@@ -1478,10 +1502,11 @@ impl Parser {
                             break;
                         }
                     }
-                    TokenKind::Ident(s) => {
-                        let s = s.clone();
-                        self.bump();
-                        text.push_str(&s);
+                    TokenKind::Ident(_) => {
+                        // 泛型实参里也允许限定名：`Option<m.Qty>`、`Result<m.A, m.B>`。
+                        if let Some(s) = self.read_qualified_ident() {
+                            text.push_str(&s);
+                        }
                         if depth == 1 && matches!(self.peek().kind, TokenKind::Comma) {
                             self.bump();
                             text.push_str(", ");

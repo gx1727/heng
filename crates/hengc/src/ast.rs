@@ -17,10 +17,14 @@ pub struct ProgramAst {
     pub imports: Vec<ImportDecl>,
 }
 
-/// 一条 `import <模块>;` 语句。
+/// 一条 `import <模块> [as <别名>];` 语句。
+///
+/// 没有 `as` 时是未限定导入（把对方的 `pub` 名字倒进当前命名空间，也允许 `models.X` 限定写法）；
+/// 有 `as` 时是命名空间式导入（只能 `m.X`，不引入未限定名）。
 #[derive(Debug, Clone)]
 pub struct ImportDecl {
     pub name: String,
+    pub alias: Option<String>,
     pub line: usize,
 }
 
