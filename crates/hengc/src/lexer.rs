@@ -49,6 +49,8 @@ pub enum TokenKind {
     Lt,
     /// `>`
     Gt,
+    /// `..`（区间）
+    DotDot,
     Eof,
 }
 
@@ -87,6 +89,7 @@ impl TokenKind {
             TokenKind::Percent => "%",
             TokenKind::Lt => "<",
             TokenKind::Gt => ">",
+            TokenKind::DotDot => "..",
             TokenKind::Eof => "eof",
         }
     }
@@ -253,6 +256,7 @@ impl<'a> Lexer<'a> {
             "!=" => Some(TokenKind::Ne),
             "&&" => Some(TokenKind::AndAnd),
             "||" => Some(TokenKind::OrOr),
+            ".." => Some(TokenKind::DotDot),
             _ => None,
         }
     }
@@ -309,10 +313,18 @@ impl<'a> Lexer<'a> {
                 end = idx + c.len_utf8();
                 continue;
             }
+            // 小数点：只有后面紧跟数字才算小数（否则是 `..` 区间运算符）。
             if c == '.' && !seen_dot {
-                seen_dot = true;
-                end = idx + c.len_utf8();
-                continue;
+                let next_is_digit = rest[idx + c.len_utf8()..]
+                    .chars()
+                    .next()
+                    .map(|n| n.is_ascii_digit())
+                    .unwrap_or(false);
+                if next_is_digit {
+                    seen_dot = true;
+                    end = idx + c.len_utf8();
+                    continue;
+                }
             }
             break;
         }

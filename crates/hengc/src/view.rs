@@ -292,6 +292,15 @@ fn summarize_body(r: &HirRule) -> Vec<String> {
             crate::expr::Stmt::Transaction { body, .. } => {
                 format!("transaction（{} 条语句）", body.len())
             }
+            crate::expr::Stmt::While { body, .. } => {
+                format!("while（{} 条语句）", body.len())
+            }
+            crate::expr::Stmt::For { var, body, .. } => {
+                format!("for {}（{} 条语句）", var, body.len())
+            }
+            crate::expr::Stmt::Break { .. } => "break".to_string(),
+            crate::expr::Stmt::Continue { .. } => "continue".to_string(),
+            crate::expr::Stmt::Assign { name, .. } => format!("{} = ...", name),
         };
         out.push(line);
     }

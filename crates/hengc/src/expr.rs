@@ -60,6 +60,11 @@ pub enum Expr {
         expr: Box<Expr>,
         handler: OrHandler,
     },
+    /// 整型区间：`0..n`。
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+    },
 }
 
 impl Expr {
@@ -171,6 +176,29 @@ pub enum Stmt {
         on_abort: Option<Block>,
         /// `on_abort(...)` 的参数名（错误值绑定名）。
         on_abort_param: Option<String>,
+        line: usize,
+    },
+    /// `while (cond) { ... }`
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+        line: usize,
+    },
+    /// `for <var> in <iter> { ... }`
+    For {
+        var: String,
+        iter: Expr,
+        body: Vec<Stmt>,
+        line: usize,
+    },
+    /// `break;`
+    Break { line: usize },
+    /// `continue;`
+    Continue { line: usize },
+    /// 赋值：`x = expr;`
+    Assign {
+        name: String,
+        value: Expr,
         line: usize,
     },
 }

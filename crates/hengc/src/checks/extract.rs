@@ -96,6 +96,16 @@ fn walk_stmts(stmts: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
                     walk_stmts(&b.stmts, f);
                 }
             }
+            Stmt::While { cond, body, .. } => {
+                walk_expr(cond, f);
+                walk_stmts(body, f);
+            }
+            Stmt::For { iter, body, .. } => {
+                walk_expr(iter, f);
+                walk_stmts(body, f);
+            }
+            Stmt::Assign { value, .. } => walk_expr(value, f),
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
 }
@@ -147,6 +157,10 @@ fn walk_expr(expr: &Expr, f: &mut dyn FnMut(&Stmt)) {
                 OrHandler::Raise { error } => walk_expr(error, f),
                 OrHandler::Block(b) => walk_stmts(&b.stmts, f),
             }
+        }
+        Expr::Range { start, end } => {
+            walk_expr(start, f);
+            walk_expr(end, f);
         }
         Expr::IntLiteral(_)
         | Expr::StringLiteral(_)
@@ -369,6 +383,9 @@ pub fn expr_text(expr: &Expr) -> String {
         Expr::If { .. } => "if { .. }".to_string(),
         Expr::Block { .. } => "{ .. }".to_string(),
         Expr::Or { expr, .. } => format!("{} or ..", expr_text(expr)),
+        Expr::Range { start, end } => {
+            format!("{}..{}", expr_text(start), expr_text(end))
+        }
     }
 }
 

@@ -889,6 +889,15 @@ impl Parser {
                 rhs: Box::new(rhs),
             };
         }
+        // 区间 `a..b`：优先级低于算术、高于 `or`。
+        if min_prec <= 1 && matches!(self.peek().kind, TokenKind::DotDot) {
+            self.bump();
+            let end = self.parse_expr_prec(2)?;
+            lhs = Expr::Range {
+                start: Box::new(lhs),
+                end: Box::new(end),
+            };
+        }
         // `or` 处理：最低优先级，出现在表达式层，因此 `let x = e or {...}`
         // 与 `e or raise E;` 都能正确挂接。
         if min_prec <= 1 && self.at_ident("or") {
@@ -1314,7 +1323,58 @@ impl Parser {
                             line,
                         })
                     }
-                    _ => self.parse_expr_stmt(line),
+                    "while" => {
+                        self.bump();
+                        let cond = self.parse_expr()?;
+                        let body_tokens = self.collect_brace_block()?;
+                        let body = self.parse_stmt_list(body_tokens);
+                        Some(Stmt::While { cond, body, line })
+                    }
+                    "for" => {
+                        self.bump();
+                        let (var, _) = self.expect_ident()?;
+                        if self.at_ident("in") {
+                            self.bump();
+                        }
+                        let iter = self.parse_expr()?;
+                        let body_tokens = self.collect_brace_block()?;
+                        let body = self.parse_stmt_list(body_tokens);
+                        Some(Stmt::For {
+                            var,
+                            iter,
+                            body,
+                            line,
+                        })
+                    }
+                    "break" => {
+                        self.bump();
+                        if matches!(self.peek().kind, TokenKind::Semi) {
+                            self.bump();
+                        }
+                        Some(Stmt::Break { line })
+                    }
+                    "continue" => {
+                        self.bump();
+                        if matches!(self.peek().kind, TokenKind::Semi) {
+                            self.bump();
+                        }
+                        Some(Stmt::Continue { line })
+                    }
+                    _ => {
+                        // 赋值语句：`x = expr;`（`==` 是独立 token EqEq，不会误判）。
+                        if matches!(self.peek_at(1).kind, TokenKind::Equals) {
+                            let name = kw.clone();
+                            self.bump(); // 标识符
+                            self.bump(); // `=`
+                            let value = self.parse_expr()?;
+                            if matches!(self.peek().kind, TokenKind::Semi) {
+                                self.bump();
+                            }
+                            Some(Stmt::Assign { name, value, line })
+                        } else {
+                            self.parse_expr_stmt(line)
+                        }
+                    }
                 }
             }
             _ => self.parse_expr_stmt(line),
@@ -1617,6 +1677,7 @@ fn tokens_to_text(toks: &[Token]) -> String {
             TokenKind::NumberLit(s) => s.clone(),
             TokenKind::StringLit(s) => format!("\"{}\"", s),
             TokenKind::Dot => ".".to_string(),
+            TokenKind::DotDot => "..".to_string(),
             TokenKind::LParen => "(".to_string(),
             TokenKind::RParen => ")".to_string(),
             TokenKind::Comma => ",".to_string(),

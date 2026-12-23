@@ -117,6 +117,20 @@ fn collect_stmt_variants(stmt: &crate::expr::Stmt, out: &mut HashSet<String>) {
                 }
             }
         }
+        Stmt::While { cond, body, .. } => {
+            collect_expr_variants(cond, out);
+            for s in body {
+                collect_stmt_variants(s, out);
+            }
+        }
+        Stmt::For { iter, body, .. } => {
+            collect_expr_variants(iter, out);
+            for s in body {
+                collect_stmt_variants(s, out);
+            }
+        }
+        Stmt::Assign { value, .. } => collect_expr_variants(value, out),
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
     }
 }
 

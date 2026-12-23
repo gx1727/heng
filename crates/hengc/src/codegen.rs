@@ -645,6 +645,7 @@ pub fn gen_expr(ctx: &CodegenCtx, expr: &Expr) -> String {
         }
         Expr::Block { stmts } => format!("{{ {} }}", gen_block(ctx, stmts, 2)),
         Expr::Or { expr, handler } => gen_or(ctx, expr, handler),
+        Expr::Range { .. } => unimplemented!("codegen for Expr::Range 在 Task 4 实现"),
     }
 }
 
@@ -742,6 +743,7 @@ pub fn gen_stmt(ctx: &CodegenCtx, stmt: &Stmt, indent: usize) -> String {
             on_abort_param.as_deref(),
             indent,
         ),
+        _ => unimplemented!("codegen for 循环/赋值语句在 Task 4 实现"),
     }
 }
 
