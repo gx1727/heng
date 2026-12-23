@@ -1238,6 +1238,10 @@ impl Parser {
                 match kw.as_str() {
                     "let" => {
                         self.bump();
+                        // 可选的 `mut`：Heng 的局部绑定本身可变，这里接受并忽略 `mut`。
+                        if self.at_ident("mut") {
+                            self.bump();
+                        }
                         let (name, _) = self.expect_ident()?;
                         let mut ty = None;
                         if matches!(self.peek().kind, TokenKind::Colon) {

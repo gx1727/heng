@@ -839,6 +839,7 @@ fn run_build(
         hir.states.extend(h.states);
         hir.enums.extend(h.enums);
         hir.rules.extend(h.rules);
+        hir.functions.extend(h.functions);
         hir.services.extend(h.services);
     }
     let code = hengc::codegen::generate_types(&hir);
@@ -849,15 +850,21 @@ fn run_build(
     let demo_entry = hengc::codegen::generate_entry(&hir, db_mode);
     let seed = hengc::codegen::generate_seed(&hir);
     let service = hengc::codegen::generate_service_with_hooks(&hir, middleware.is_some());
+    let functions = hengc::codegen::generate_functions(&hir);
 
-    // `service` 声明有错时不生成代码：否则会生成编译不过的 Rust，报错难懂。
-    let service_diags = hengc::checks::service::check_service(&hir);
-    let service_errors: Vec<&hengc::diagnostic::Diagnostic> = service_diags
+    // 生成前先跑静态闸门：有 error 就不生成，否则会生成编译不过的 Rust，报错难懂。
+    let mut gate: Vec<hengc::diagnostic::Diagnostic> = hengc::checks::service::check_service(&hir);
+    for ast in &programs {
+        hengc::checks::function::check_function_purity(ast, &mut gate);
+        hengc::checks::function::check_loops(ast, &mut gate);
+    }
+    gate.extend(hengc::checks::function::check_function_program(&hir));
+    let gate_errors: Vec<&hengc::diagnostic::Diagnostic> = gate
         .iter()
         .filter(|d| d.severity == hengc::diagnostic::Severity::Error)
         .collect();
-    if !service_errors.is_empty() {
-        for d in &service_errors {
+    if !gate_errors.is_empty() {
+        for d in &gate_errors {
             println!(
                 "[line {}] [{}] {} ({}): {}",
                 d.line,
@@ -901,8 +908,8 @@ fn run_build(
     std::fs::write(
         out_dir.join("src/app.rs"),
         format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            code, converters, schema_desc, printer, rules, seed, demo_entry, service
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            code, converters, schema_desc, printer, rules, functions, seed, demo_entry, service
         ),
     )
     .map_err(|e| e.to_string())?;

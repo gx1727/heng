@@ -165,6 +165,8 @@ pub struct CodegenCtx<'a> {
     pub error_type: String,
     /// context 绑定名（这些是 `Option<T>`，字段访问需要先解包）。
     pub option_bindings: std::collections::HashSet<String>,
+    /// 已声明的 function 名（调用它们时生成 `snake(name)` 而不是原名）。
+    pub function_names: std::collections::HashSet<String>,
 }
 
 /// 从 rule 的返回类型中取出 Ok 类型（`Result<T, E>` → `T`）。
@@ -578,7 +580,12 @@ pub fn gen_expr(ctx: &CodegenCtx, expr: &Expr) -> String {
                     }
                 })
                 .collect();
-            format!("{}({})", gen_expr(ctx, callee), a.join(", "))
+            // 调用 function：`ApplyDiscount(...)` → `apply_discount(...)`。
+            let callee_text = match callee_name(callee) {
+                Some(name) if ctx.function_names.contains(&name) => snake(&name),
+                _ => gen_expr(ctx, callee),
+            };
+            format!("{}({})", callee_text, a.join(", "))
         }
         Expr::MethodCall {
             receiver,
@@ -1045,6 +1052,213 @@ pub fn pascal_case(name: &str) -> String {
 }
 
 /// 生成 App 结构体、Entity 实现与 rule 函数。
+/// 取调用表达式的被调名（`F()` 的 callee 可能是 `Ident` 或单段 `Path`）。
+fn callee_name(callee: &Expr) -> Option<String> {
+    match callee {
+        Expr::Ident(name) => Some(name.clone()),
+        Expr::Path { segments } if segments.len() == 1 => segments.first().cloned(),
+        _ => None,
+    }
+}
+
+/// 生成全部 `function` 的 Rust 函数。
+pub fn generate_functions(hir: &HirProgram) -> String {
+    let mut out = String::new();
+    let names: std::collections::HashSet<String> =
+        hir.functions.iter().map(|f| f.name.clone()).collect();
+    for f in &hir.functions {
+        out.push_str(&generate_function(hir, f, &names));
+    }
+    out
+}
+
+/// 生成单个 function（纯计算：无 ctx、无快照、无事务）。
+fn generate_function(
+    hir: &HirProgram,
+    f: &crate::hir::HirFunction,
+    function_names: &std::collections::HashSet<String>,
+) -> String {
+    let mut out = String::new();
+    let fn_name = snake(&f.name);
+    let ret = match &f.return_type {
+        Some(t) => rust_type_name(hir, t),
+        None => "()".to_string(),
+    };
+    let _ = writeln!(out, "pub fn {}(", fn_name);
+    for p in &f.params {
+        let _ = writeln!(out, "    {}: {},", p.name, rust_type_name(hir, &p.ty));
+    }
+    let _ = writeln!(out, ") -> {} {{", ret);
+
+    let ctx = CodegenCtx {
+        hir,
+        rule_name: f.name.clone(),
+        param_types: f
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.ty.clone()))
+            .collect(),
+        error_type: result_error_type(hir, f.return_type.as_deref()),
+        option_bindings: std::collections::HashSet::new(),
+        function_names: function_names.clone(),
+    };
+    let params: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+
+    // ---- requires 断言 ----
+    let intervals = crate::analysis::hir_param_intervals(hir, &f.params);
+    for req in &f.contract.requires {
+        let head = format!("function {} requires violated: {}", f.name, req.text);
+        let context = fn_context(&f.name, "requires", &params);
+        let cmp = match &req.comparison {
+            Some(c) => c,
+            None => {
+                let _ = writeln!(
+                    out,
+                    "    crate::runtime::assert_or_panic(false, {:?}, &{});",
+                    head, context
+                );
+                continue;
+            }
+        };
+        let verdict = crate::analysis::classify(cmp, &intervals);
+        if verdict == crate::analysis::Verdict::Runtime {
+            let _ = writeln!(
+                out,
+                "    crate::runtime::assert_or_panic({}, {:?}, &{});",
+                gen_expr(&ctx, &comparison_to_expr(cmp)),
+                head,
+                context
+            );
+        }
+    }
+
+    // ---- impl 体 + 尾表达式 ----
+    let (body_stmts, tail) = if matches!(f.body.last(), Some(Stmt::Return { value: Some(_), .. })) {
+        let mut v = f.body.clone();
+        let tail_expr = match v.last_mut() {
+            Some(Stmt::Return {
+                value: Some(val), ..
+            }) => {
+                let e = val.clone();
+                v.pop();
+                Some(e)
+            }
+            _ => None,
+        };
+        (gen_block(&ctx, &v, 1), tail_expr)
+    } else {
+        (gen_block(&ctx, &f.body, 1), None)
+    };
+    out.push_str(&body_stmts);
+
+    let is_result = ret.starts_with("Result<");
+    let mut result_binding: Option<String> = None;
+    let mut fallback_tail: Option<String> = None;
+    match &tail {
+        Some(e) if ret != "()" => {
+            result_binding = Some(format!("    let __result = {};\n", gen_expr(&ctx, e)));
+        }
+        Some(_) => fallback_tail = Some("    todo!()\n".to_string()),
+        None => {
+            if ret != "()" {
+                let ok_ty = ok_type_from_return(hir, f.return_type.as_deref());
+                match ok_ty {
+                    Some(t) => {
+                        result_binding = Some(format!(
+                            "    // 警告: function 未显式返回，生成零值\n    let __result = Ok({});\n",
+                            zero_value(hir, &t)
+                        ));
+                    }
+                    None => fallback_tail = Some("    todo!()\n".to_string()),
+                }
+            }
+        }
+    }
+    if let Some(code) = &result_binding {
+        out.push_str(code);
+    }
+
+    // ---- ensures 断言 ----
+    for ens in &f.contract.ensures {
+        if ens.is_err_branch {
+            continue;
+        }
+        let body_text = match ens.text.split(" implies ").nth(1) {
+            Some(b) => b.trim(),
+            None => ens.text.trim(),
+        };
+        let body_text = body_text.replace("result", "__result");
+        let head = format!("function {} ensures violated: {}", f.name, ens.text);
+        let context = fn_context(&f.name, "ensures", &params);
+        let expr = gen_expr(&ctx, &parse_expr_text(&body_text));
+        if is_result && result_binding.is_some() {
+            let _ = writeln!(out, "    if __result.is_ok() {{");
+            let _ = writeln!(
+                out,
+                "        crate::runtime::assert_or_panic({}, {:?}, &{});",
+                expr, head, context
+            );
+            out.push_str("    }\n");
+        } else {
+            let _ = writeln!(
+                out,
+                "    crate::runtime::assert_or_panic({}, {:?}, &{});",
+                expr, head, context
+            );
+        }
+    }
+
+    if let Some(code) = fallback_tail {
+        out.push_str(&code);
+    } else if result_binding.is_some() && ret != "()" {
+        out.push_str("    __result\n");
+    }
+    out.push_str("}\n\n");
+    out
+}
+
+/// function 断言失败的上下文串：`function=<名字> phase=<阶段>`（带参数值）。
+fn fn_context(name: &str, phase: &str, params: &[String]) -> String {
+    let head = format!("function={} phase={}", name, phase);
+    if params.is_empty() {
+        format!("format!({:?})", head)
+    } else {
+        let items: Vec<String> = params.iter().map(|p| format!("&{}", p)).collect();
+        format!(
+            "format!({:?}, ({},))",
+            format!("{} params={{:?}}", head),
+            items.join(", ")
+        )
+    }
+}
+
+/// `Result<T, E>` 的错误类型名。
+fn result_error_type(hir: &HirProgram, return_type: Option<&str>) -> String {
+    let text = match return_type {
+        Some(t) => t.trim(),
+        None => return String::new(),
+    };
+    let inner = match text
+        .strip_prefix("Result<")
+        .and_then(|s| s.strip_suffix('>'))
+    {
+        Some(i) => i,
+        None => return String::new(),
+    };
+    match inner.rsplit_once(',') {
+        Some((_, e)) => rust_type_name(hir, e.trim()),
+        None => String::new(),
+    }
+}
+
+/// `Result<T, E>` 的 Ok 类型名（非 Result 返回 None）。
+fn ok_type_from_return(hir: &HirProgram, return_type: Option<&str>) -> Option<String> {
+    let text = return_type?.trim();
+    let inner = text.strip_prefix("Result<")?.strip_suffix('>')?;
+    let (ok, _) = inner.rsplit_once(',')?;
+    Some(rust_type_name(hir, ok.trim()))
+}
+
 pub fn generate_rules(hir: &HirProgram) -> String {
     let mut out = String::new();
 
@@ -1256,6 +1470,7 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
             .collect(),
         error_type: error_type_of(hir, r),
         option_bindings: r.context.iter().map(|c| c.name.clone()).collect(),
+        function_names: hir.functions.iter().map(|f| f.name.clone()).collect(),
     };
 
     // ---- requires 断言（仅 Runtime 类需要运行时断言）----
@@ -1521,6 +1736,7 @@ fn rewrite_ensures(hir: &HirProgram, r: &HirRule, text: &str) -> Option<String> 
             .collect(),
         error_type: error_type_of(hir, r),
         option_bindings: r.context.iter().map(|c| c.name.clone()).collect(),
+        function_names: hir.functions.iter().map(|f| f.name.clone()).collect(),
     };
     Some(gen_expr(&ctx, &expr))
 }
@@ -2458,6 +2674,7 @@ mod tests {
             param_types: std::collections::HashMap::new(),
             error_type: String::new(),
             option_bindings: std::collections::HashSet::new(),
+            function_names: std::collections::HashSet::new(),
         };
         let e = Expr::Path {
             segments: vec!["ReservationStatus".into(), "Reserved".into()],
@@ -2474,6 +2691,7 @@ mod tests {
             param_types: std::collections::HashMap::new(),
             error_type: String::new(),
             option_bindings: std::collections::HashSet::new(),
+            function_names: std::collections::HashSet::new(),
         };
         let e = Expr::Binary {
             op: crate::expr::BinOp::Ge,
@@ -2493,6 +2711,7 @@ mod tests {
             param_types: std::collections::HashMap::new(),
             error_type: String::new(),
             option_bindings: std::collections::HashSet::new(),
+            function_names: std::collections::HashSet::new(),
         };
         let s = Stmt::Let {
             name: "next_qty".into(),
@@ -2511,6 +2730,7 @@ mod tests {
             param_types: std::collections::HashMap::new(),
             error_type: String::new(),
             option_bindings: std::collections::HashSet::new(),
+            function_names: std::collections::HashSet::new(),
         }
     }
 
