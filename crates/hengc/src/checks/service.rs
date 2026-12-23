@@ -84,6 +84,135 @@ pub fn check_service_files(
     check_service_with_project(&hir, entry.unwrap_or(EntryMode::Auto))
 }
 
+/// 收集 rule 里真正会用到的错误变体（`Err(E.X)` / `raise E.X`）。
+///
+/// E607 只要求这些变体有状态码映射：枚举里声明但 rule 不会返回的变体不必映射。
+fn used_error_variants(rule: &crate::hir::HirRule) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for stmt in &rule.body {
+        collect_stmt_variants(stmt, &mut out);
+    }
+    out
+}
+
+/// 语句里的错误变体。
+fn collect_stmt_variants(stmt: &crate::expr::Stmt, out: &mut HashSet<String>) {
+    use crate::expr::Stmt;
+    match stmt {
+        Stmt::Let { init, .. } => collect_expr_variants(init, out),
+        Stmt::Expr { expr, .. } => collect_expr_variants(expr, out),
+        Stmt::Return { value, .. } => {
+            if let Some(v) = value {
+                collect_expr_variants(v, out);
+            }
+        }
+        Stmt::Raise { error, .. } => add_variant(error, out),
+        Stmt::Transaction { body, on_abort, .. } => {
+            for s in body {
+                collect_stmt_variants(s, out);
+            }
+            if let Some(b) = on_abort {
+                for s in &b.stmts {
+                    collect_stmt_variants(s, out);
+                }
+            }
+        }
+    }
+}
+
+/// 表达式里的错误变体。
+fn collect_expr_variants(expr: &crate::expr::Expr, out: &mut HashSet<String>) {
+    use crate::expr::{Arg, Expr, MatchBody, OrHandler};
+    match expr {
+        Expr::Call { callee, args } => {
+            // `Err(E.X)`：错误变体在实参里（`Err` 解析成路径或标识符）。
+            if is_err_callee(callee) {
+                for a in args {
+                    if let Arg::Positional(e) = a {
+                        add_variant(e, out);
+                    }
+                }
+            }
+            collect_expr_variants(callee, out);
+            for a in args {
+                match a {
+                    Arg::Positional(e) => collect_expr_variants(e, out),
+                    Arg::Named { value, .. } => collect_expr_variants(value, out),
+                }
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_expr_variants(receiver, out);
+            for a in args {
+                match a {
+                    Arg::Positional(e) => collect_expr_variants(e, out),
+                    Arg::Named { value, .. } => collect_expr_variants(value, out),
+                }
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_variants(lhs, out);
+            collect_expr_variants(rhs, out);
+        }
+        Expr::Unary { operand, .. } => collect_expr_variants(operand, out),
+        Expr::Match { scrutinee, arms } => {
+            collect_expr_variants(scrutinee, out);
+            for arm in arms {
+                match &arm.body {
+                    MatchBody::Expr(e) => collect_expr_variants(e, out),
+                    MatchBody::Stmt(s) => collect_stmt_variants(s, out),
+                }
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_variants(cond, out);
+            collect_expr_variants(then_branch, out);
+            if let Some(e) = else_branch {
+                collect_expr_variants(e, out);
+            }
+        }
+        Expr::Block { stmts } => {
+            for s in stmts {
+                collect_stmt_variants(s, out);
+            }
+        }
+        Expr::Or { expr, handler } => {
+            collect_expr_variants(expr, out);
+            match handler {
+                OrHandler::Raise { error } => add_variant(error, out),
+                OrHandler::Block(b) => {
+                    for s in &b.stmts {
+                        collect_stmt_variants(s, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 判断表达式是不是 `Err` 构造器。
+fn is_err_callee(expr: &crate::expr::Expr) -> bool {
+    match expr {
+        crate::expr::Expr::Ident(name) => name == "Err",
+        crate::expr::Expr::Path { segments } => segments.len() == 1 && segments[0] == "Err",
+        _ => false,
+    }
+}
+
+/// 把 `E.X` 这样的路径记成变体 `X`。
+fn add_variant(expr: &crate::expr::Expr, out: &mut HashSet<String>) {
+    if let Some(segs) = expr.path() {
+        if let Some(last) = segs.last() {
+            out.insert(last.clone());
+        }
+    }
+}
+
 /// 检查一条路由。
 fn check_route(
     hir: &HirProgram,
@@ -181,11 +310,16 @@ fn check_route(
                     ));
                 }
             }
-            // E607：错误枚举的每个变体都要有映射。
+            // E607：rule 实际会返回的错误变体都要有映射。
             if let Some(enum_decl) = hir.enums.iter().find(|e| e.name == err) {
                 let mapped: HashSet<&str> =
                     route.errors.iter().map(|m| m.variant.as_str()).collect();
+                let used = used_error_variants(rule);
                 for variant in &enum_decl.variants {
+                    if !used.contains(variant.as_str()) {
+                        // 这个变体 rule 不会返回，映射可有可无。
+                        continue;
+                    }
                     if !mapped.contains(variant.as_str()) {
                         diags.push(Diagnostic::error(
                             codes::E607_ERROR_VARIANT_UNMAPPED,

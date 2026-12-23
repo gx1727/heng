@@ -1,0 +1,129 @@
+// 订单服务的业务规则：下单、查单、取消。
+
+rule PlaceOrder(
+  order_id: OrderId,
+  sku_id: SkuId,
+  qty: Quantity
+): Result<OrderStatus, OrderError> {
+  intent {
+    "为订单预占库存：校验库存与订单状态，在同一事务内扣减库存并把订单推进到已下单。"
+  }
+
+  context {
+    sku_before: Option<Sku> = db.Sku.get(sku_id);
+    order_before: Option<Order> = db.Order.get(order_id);
+  }
+
+  contract {
+    ensures(result.is_ok() implies
+      sku_after.available_qty == sku_before.available_qty - qty);
+    ensures(result.is_ok() implies
+      order_after.status == OrderStatus.Placed);
+    ensures(result.is_err() implies
+      order_after.status == order_before.status);
+  }
+
+  effects {
+    read(db.Sku, by: sku_id);
+    read(db.Order, by: order_id);
+    write(db.Sku, by: sku_id, max_rows: 1, versioned);
+    write(db.Order, by: order_id, max_rows: 1, versioned);
+  }
+
+  impl @ai {
+    let sku = match (sku_before) {
+      Some(s) => s,
+      None => return Err(OrderError.NotFound),
+    };
+    let order = match (order_before) {
+      Some(o) => o,
+      None => return Err(OrderError.NotFound),
+    };
+
+    if (order.status == OrderStatus.Cancelled) {
+      return Err(OrderError.AlreadyCancelled);
+    }
+
+    if (sku.available_qty < qty) {
+      return Err(OrderError.OutOfStock);
+    }
+
+    let next_qty: StockQty = sku.available_qty.checked_sub(qty) or {
+      return Err(OrderError.OutOfStock);
+    };
+
+    transaction {
+      db.Sku.set_available(id: sku_id, available_qty: next_qty, expected_version: sku.version)
+        or raise OrderError.OutOfStock;
+      db.Order.set_status(id: order_id, status: OrderStatus.Placed, expected_version: order.version)
+        or raise OrderError.AlreadyCancelled;
+    } on_abort(err) {
+      return Err(err);
+    }
+
+    return Ok(OrderStatus.Placed);
+  }
+}
+
+rule GetOrder(order_id: OrderId): Result<OrderStatus, OrderError> {
+  intent { "查询订单当前状态。" }
+
+  context {
+    order_before: Option<Order> = db.Order.get(order_id);
+  }
+
+  contract {
+  }
+
+  effects {
+    read(db.Order, by: order_id);
+  }
+
+  impl @ai {
+    let order = match (order_before) {
+      Some(o) => o,
+      None => return Err(OrderError.NotFound),
+    };
+    return Ok(order.status);
+  }
+}
+
+rule CancelOrder(order_id: OrderId): Result<OrderStatus, OrderError> {
+  intent { "取消订单：已下单与草稿都可取消，已取消的订单不能重复取消。" }
+
+  context {
+    order_before: Option<Order> = db.Order.get(order_id);
+  }
+
+  contract {
+    ensures(result.is_ok() implies
+      order_after.status == OrderStatus.Cancelled);
+    ensures(result.is_err() implies
+      order_after.status == order_before.status);
+  }
+
+  effects {
+    read(db.Order, by: order_id);
+    write(db.Order, by: order_id, max_rows: 1, versioned);
+  }
+
+  impl @ai {
+    let order = match (order_before) {
+      Some(o) => o,
+      None => return Err(OrderError.NotFound),
+    };
+
+    if (order.status == OrderStatus.Cancelled) {
+      return Err(OrderError.AlreadyCancelled);
+    }
+
+    transaction {
+      db.Order.set_status(id: order_id, status: OrderStatus.Cancelled, expected_version: order.version)
+        or raise OrderError.AlreadyCancelled;
+    } on_abort(err) {
+      return Err(err);
+    }
+
+    return Ok(OrderStatus.Cancelled);
+  }
+}

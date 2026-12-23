@@ -1314,27 +1314,20 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     };
     out.push_str(&body_stmts);
 
-    // ---- ensures 断言 ----
-    for ens in &r.contract.ensures {
-        if let Some(text) = rewrite_ensures(hir, r, &ens.text) {
-            out.push_str(&format!(
-                "    crate::runtime::assert_or_panic({}, \"ensures violated: {}\", &{});\n",
-                text,
-                ens.text,
-                ctx_context(r, "ensures", &[], &snapshot_names(r))
-            ));
-        }
-    }
-
-    // ---- 尾表达式 ----
-    match tail {
+    // ---- 结果绑定 ----
+    // 结果先绑定成 `__result`：ensures 需要看到结果，
+    // `result.is_ok() implies ...` 只在成功时成立。
+    let is_result = ret.starts_with("Result<");
+    let mut result_binding: Option<String> = None;
+    let mut fallback_tail: Option<String> = None;
+    match &tail {
         Some(e) => {
             if ret == "()" {
                 // 未声明返回类型却返回值：无法推断错误类型，交给前端检查。
-                out.push_str("    // 警告: rule 未声明返回类型却返回了值\n");
-                out.push_str("    todo!()\n");
+                fallback_tail =
+                    Some("    // 警告: rule 未声明返回类型却返回了值\n    todo!()\n".to_string());
             } else {
-                out.push_str(&format!("    {}\n", gen_expr(&ctx, &e)));
+                result_binding = Some(format!("    let __result = {};\n", gen_expr(&ctx, e)));
             }
         }
         None => {
@@ -1342,13 +1335,52 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
                 // 函数体没有以 return 结尾：按返回类型给出零值（前端可另行提示）。
                 match ok_type_of(hir, r) {
                     Some(t) => {
-                        out.push_str("    // 警告: rule 未显式返回，生成零值\n");
-                        let _ = writeln!(out, "    Ok({})", zero_value(hir, &t));
+                        result_binding = Some(format!(
+                            "    // 警告: rule 未显式返回，生成零值\n    let __result = Ok({});\n",
+                            zero_value(hir, &t)
+                        ));
                     }
-                    None => out.push_str("    todo!()\n"),
+                    None => fallback_tail = Some("    todo!()\n".to_string()),
                 }
             }
         }
+    }
+    if let Some(code) = &result_binding {
+        out.push_str(code);
+    }
+
+    // ---- ensures 断言 ----
+    for ens in &r.contract.ensures {
+        if let Some(text) = rewrite_ensures(hir, r, &ens.text) {
+            if ens.is_err_branch {
+                // 失败分支的 ensures 要在「返回错误」时检查；失败路径是早退，
+                // 断言点不可达，因此这里不检查（否则会在成功路径上误报）。
+                continue;
+            }
+            let assertion = format!(
+                "crate::runtime::assert_or_panic({}, \"ensures violated: {}\", &{});\n",
+                text,
+                ens.text,
+                ctx_context(r, "ensures", &[], &snapshot_names(r))
+            );
+            if is_result && result_binding.is_some() {
+                // `result.is_ok() implies X`：只在成功时断言 X。
+                out.push_str("    if __result.is_ok() {\n");
+                out.push_str("        ");
+                out.push_str(&assertion);
+                out.push_str("    }\n");
+            } else {
+                out.push_str("    ");
+                out.push_str(&assertion);
+            }
+        }
+    }
+
+    // ---- 返回 ----
+    if let Some(code) = fallback_tail {
+        out.push_str(&code);
+    } else if result_binding.is_some() && ret != "()" {
+        out.push_str("    __result\n");
     }
 
     out.push_str("}\n\n");

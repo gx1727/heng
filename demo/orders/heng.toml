@@ -1,0 +1,11 @@
+[project]
+name = "orders"
+db = "memory"
+entry = "auto"
+
+[service]
+host = "127.0.0.1"
+port = 8080
+
+[sources]
+files = ["src/models.heng", "src/rules.heng", "src/service.heng"]

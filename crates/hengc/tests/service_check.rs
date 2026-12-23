@@ -40,7 +40,7 @@ fn same_rule_two_routes_is_e606() {
 #[test]
 fn unmapped_error_variant_is_e607() {
     let c = codes(
-        "enum E { A; B; } rule R(): Result<Int, E> { impl @ai {} } service S { route GET /a -> R { error A -> 409; } }",
+        "enum E { A; B; } rule R(): Result<Int, E> { impl @ai { return Err(E.B); } } service S { route GET /a -> R { error A -> 409; } }",
     );
     assert!(c.contains(&"E607_ERROR_VARIANT_UNMAPPED".to_string()));
 }

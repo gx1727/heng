@@ -18,6 +18,7 @@ HENGC=target/debug/hengc
 SRC=demo/ledger.heng
 OUT=/tmp/heng-demo
 OUT_SQLITE=/tmp/heng-demo-sqlite
+OUT_ORDERS=/tmp/heng-demo-orders
 DB=/tmp/heng-demo.db
 
 hr() { printf '\n══════════════════════════════════════════════════════════════\n%s\n══════════════════════════════════════════════════════════════\n' "$1"; }
@@ -80,5 +81,24 @@ echo "— after 快照无从合成：ensures 引用了没有写操作支撑的 w
 $HENGC check examples/e405_after_snapshot_missing.heng
 echo "exit=$?（应为 1）"
 set -e
+
+# ── 11. 订单服务：声明式 HTTP 服务 ──────────────────────────────
+hr "11. 订单服务：service 块 → HTTP 服务（POST /orders/1/items）"
+rm -rf "$OUT_ORDERS"
+$HENGC build --project demo/orders/heng.toml --out "$OUT_ORDERS" 2>/dev/null | tail -1
+echo "--- 启动服务并请求一次 ---"
+if command -v curl >/dev/null 2>&1; then
+  HENG_PORT=18123 "$OUT_ORDERS/target/debug/orders" &
+  SERVER_PID=$!
+  sleep 1
+  curl -s -X POST "http://127.0.0.1:18123/orders/1/items" -d '{"sku_id":"1","qty":1}'
+  echo
+  curl -s "http://127.0.0.1:18123/orders/1"
+  echo
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+else
+  echo "（没有 curl，跳过 HTTP 请求；服务已构建：$OUT_ORDERS）"
+fi
 
 hr "demo 结束"

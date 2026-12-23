@@ -1,0 +1,23 @@
+// 订单服务的 HTTP 声明：路由 ↔ rule 一一对应。
+
+service Orders {
+  route POST /orders/{order_id}/items -> PlaceOrder as OrderStatus {
+    path order_id: OrderId;
+    body sku_id: SkuId;
+    body qty: Quantity;
+    error OutOfStock -> 409;
+    error NotFound -> 404;
+    error AlreadyCancelled -> 409;
+  }
+
+  route GET /orders/{order_id} -> GetOrder as OrderStatus {
+    path order_id: OrderId;
+    error NotFound -> 404;
+  }
+
+  route POST /orders/{order_id}/cancel -> CancelOrder as OrderStatus {
+    path order_id: OrderId;
+    error NotFound -> 404;
+    error AlreadyCancelled -> 409;
+  }
+}
