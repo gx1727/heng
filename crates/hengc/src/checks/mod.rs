@@ -161,6 +161,9 @@ pub fn check_texts(
     // 名字 → 文件：用于把跨文件诊断归属到正确的文件。
     let mut owner: std::collections::HashMap<String, std::path::PathBuf> =
         std::collections::HashMap::new();
+    // 解析结果留一份，供程序级检查（service / function / modules）使用。
+    let mut asts: Vec<(std::path::PathBuf, ProgramAst)> = Vec::new();
+    let mut units: Vec<modules::ModuleUnit> = Vec::new();
 
     for (path, text) in files {
         let tokens = Lexer::new(text).tokenize();
@@ -188,7 +191,29 @@ pub fn check_texts(
         for r in &ast.rules {
             owner.insert(r.name.clone(), path.clone());
         }
+        for e in &ast.enums {
+            owner.insert(e.name.clone(), path.clone());
+        }
+        for f in &ast.functions {
+            owner.insert(f.name.clone(), path.clone());
+        }
+        for svc in &ast.services {
+            owner.insert(svc.name.clone(), path.clone());
+        }
+        // 模块名 = 文件 stem：模块检查的诊断按"引用方模块名"归属。
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            owner.insert(stem.to_string(), path.clone());
+        }
+        units.push(modules::ModuleUnit {
+            name: path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            imports: ast.imports.iter().map(|i| i.name.clone()).collect(),
+            ast: ast.clone(),
+        });
         facts.push(crate::facts::facts_of(&ast));
+        asts.push((path.clone(), ast));
     }
 
     // 跨文件检查：诊断按 rule 名归属到文件。
@@ -199,6 +224,31 @@ pub fn check_texts(
     requires_class::check_requires(&merged, &mut cross);
     let fallback = files.first().map(|(p, _)| p.clone()).unwrap_or_default();
     for d in cross {
+        let path = owner
+            .get(&d.rule)
+            .cloned()
+            .unwrap_or_else(|| fallback.clone());
+        out.push((path, d));
+    }
+
+    // 程序级检查（与 CLI `hengc check` 同口径）：service / function / modules。
+    let mut hir = crate::hir::HirProgram::default();
+    for (_, ast) in &asts {
+        let h = crate::hir::build_hir(ast);
+        hir.types.extend(h.types);
+        hir.schemas.extend(h.schemas);
+        hir.states.extend(h.states);
+        hir.enums.extend(h.enums);
+        hir.rules.extend(h.rules);
+        hir.functions.extend(h.functions);
+        hir.services.extend(h.services);
+    }
+    let mut program: Vec<Diagnostic> = Vec::new();
+    // LSP 没有工程清单 → EntryMode::Auto（W110 不会出现）。
+    program.extend(service::check_service(&hir));
+    program.extend(function::check_function_program(&hir));
+    program.extend(modules::check_modules(&units));
+    for d in program {
         let path = owner
             .get(&d.rule)
             .cloned()
