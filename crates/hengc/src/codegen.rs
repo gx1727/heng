@@ -158,6 +158,7 @@ pub fn generate_types(hir: &HirProgram) -> String {
 }
 
 /// 生成上下文。
+#[derive(Clone)]
 pub struct CodegenCtx<'a> {
     pub hir: &'a HirProgram,
     pub rule_name: String,
@@ -169,6 +170,19 @@ pub struct CodegenCtx<'a> {
     pub option_bindings: std::collections::HashSet<String>,
     /// 已声明的 function 名（调用它们时生成 `snake(name)` 而不是原名）。
     pub function_names: std::collections::HashSet<String>,
+    /// 统一结果出口的标签：`Some` 时顶层 `return` / `raise` / `or raise` 改写为 `break '<label>`。
+    pub exit_label: Option<String>,
+    /// 正在生成事务闭包体：闭包内的 `return` / `raise` 只退出闭包，不能跳出结果块。
+    pub in_transaction: bool,
+}
+
+/// 当前语句是否可以跳出统一结果出口（事务闭包内不行）。
+fn exit_label_of<'a>(ctx: &'a CodegenCtx) -> Option<&'a str> {
+    if ctx.in_transaction {
+        None
+    } else {
+        ctx.exit_label.as_deref()
+    }
 }
 
 /// 从 rule 的返回类型中取出 Ok 类型（`Result<T, E>` → `T`）。
@@ -670,7 +684,20 @@ fn gen_or(ctx: &CodegenCtx, expr: &Expr, handler: &OrHandler) -> String {
     match handler {
         OrHandler::Raise { error } => {
             let e = gen_expr(ctx, error);
-            if is_result {
+            // 统一结果出口内用 `match` + `break`，避免 `?` 直接返回而跳过 ensures。
+            if let Some(label) = exit_label_of(ctx) {
+                if is_result {
+                    format!(
+                        "match {} {{ Ok(v) => v, Err(_) => break {} Err({}) }}",
+                        inner, label, e
+                    )
+                } else {
+                    format!(
+                        "match {} {{ Some(v) => v, None => break {} Err({}) }}",
+                        inner, label, e
+                    )
+                }
+            } else if is_result {
                 format!("{}.map_err(|_| {})?", inner, e)
             } else {
                 format!("{}.ok_or({})?", inner, e)
@@ -735,12 +762,18 @@ pub fn gen_stmt(ctx: &CodegenCtx, stmt: &Stmt, indent: usize) -> String {
                 format!("{}{};\n", pad, gen_expr(ctx, expr))
             }
         }
-        Stmt::Return { value, .. } => match value {
-            Some(v) => format!("{}return {};\n", pad, gen_expr(ctx, v)),
-            None => format!("{}return;\n", pad),
+        Stmt::Return { value, .. } => match (exit_label_of(ctx), value) {
+            (Some(label), Some(v)) => format!("{}break {} {};\n", pad, label, gen_expr(ctx, v)),
+            (Some(label), None) => format!("{}break {};\n", pad, label),
+            (None, Some(v)) => format!("{}return {};\n", pad, gen_expr(ctx, v)),
+            (None, None) => format!("{}return;\n", pad),
         },
         Stmt::Raise { error, .. } => {
-            format!("{}return Err({});\n", pad, gen_expr(ctx, error))
+            let e = gen_expr(ctx, error);
+            match exit_label_of(ctx) {
+                Some(label) => format!("{}break {} Err({});\n", pad, label, e),
+                None => format!("{}return Err({});\n", pad, e),
+            }
         }
         Stmt::Transaction {
             body,
@@ -812,7 +845,10 @@ fn gen_transaction(
         "{}let tx_result: Result<(), {}> = (|| {{\n",
         pad, err_ty
     ));
-    out.push_str(&gen_block(ctx, body, indent + 2));
+    // 事务闭包内的 `return` / `raise` 只结束闭包，交由 rollback 处理。
+    let mut tx_ctx = ctx.clone();
+    tx_ctx.in_transaction = true;
+    out.push_str(&gen_block(&tx_ctx, body, indent + 2));
     out.push_str(&format!("{}    Ok(())\n", pad));
     out.push_str("})();\n");
     out.push_str(&format!("{}match tx_result {{\n", pad));
@@ -841,11 +877,19 @@ fn gen_transaction(
             out.push_str(&format!("{}        let {} = e;\n", pad, p));
         }
         out.push_str(&gen_block(ctx, &b.stmts, indent + 2));
-        abort_returns = matches!(b.stmts.last(), Some(Stmt::Return { .. }));
+        abort_returns = matches!(
+            b.stmts.last(),
+            Some(Stmt::Return { .. } | Stmt::Raise { .. })
+        );
     }
     // on_abort 已经返回时不再追加（避免生成不可达语句）。
     if !abort_returns {
-        out.push_str(&format!("{}        return Err(e.into());\n", pad));
+        match exit_label_of(ctx) {
+            Some(label) => {
+                out.push_str(&format!("{}        break {} Err(e.into());\n", pad, label))
+            }
+            None => out.push_str(&format!("{}        return Err(e.into());\n", pad)),
+        }
     }
     out.push_str(&format!("{}    }}\n", pad));
     out.push_str(&format!("{}}}\n", pad));
@@ -1106,6 +1150,7 @@ fn generate_function(
         Some(t) => rust_type_name(hir, t),
         None => "()".to_string(),
     };
+    let is_result = ret.starts_with("Result<");
     let _ = writeln!(out, "pub fn {}(", fn_name);
     for p in &f.params {
         let _ = writeln!(out, "    {}: {},", p.name, rust_type_name(hir, &p.ty));
@@ -1123,6 +1168,12 @@ fn generate_function(
         error_type: result_error_type(hir, f.return_type.as_deref()),
         option_bindings: std::collections::HashSet::new(),
         function_names: function_names.clone(),
+        exit_label: if is_result {
+            Some("'heng_fn".to_string())
+        } else {
+            None
+        },
+        in_transaction: false,
     };
     let params: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
 
@@ -1154,86 +1205,139 @@ fn generate_function(
         }
     }
 
-    // ---- impl 体 + 尾表达式 ----
-    let (body_stmts, tail) = if matches!(f.body.last(), Some(Stmt::Return { value: Some(_), .. })) {
-        let mut v = f.body.clone();
-        let tail_expr = match v.last_mut() {
-            Some(Stmt::Return {
-                value: Some(val), ..
-            }) => {
-                let e = val.clone();
-                v.pop();
-                Some(e)
-            }
-            _ => None,
-        };
-        (gen_block(&ctx, &v, 1), tail_expr)
-    } else {
-        (gen_block(&ctx, &f.body, 1), None)
-    };
-    out.push_str(&body_stmts);
-
-    let is_result = ret.starts_with("Result<");
-    let mut result_binding: Option<String> = None;
-    let mut fallback_tail: Option<String> = None;
-    match &tail {
-        Some(e) if ret != "()" => {
-            result_binding = Some(format!("    let __result = {};\n", gen_expr(&ctx, e)));
-        }
-        Some(_) => fallback_tail = Some("    todo!()\n".to_string()),
-        None => {
-            if ret != "()" {
-                let ok_ty = ok_type_from_return(hir, f.return_type.as_deref());
-                match ok_ty {
-                    Some(t) => {
-                        result_binding = Some(format!(
-                            "    // 警告: function 未显式返回，生成零值\n    let __result = Ok({});\n",
-                            zero_value(hir, &t)
-                        ));
+    // ---- impl 体 ----
+    // 返回 `Result` 的 function 用带标签的块形成统一结果出口：提前 `return` / `raise`
+    // 先落到出口再执行失败契约；成功契约留在块内尾部，保持局部变量可见。
+    if is_result {
+        out.push_str(&format!("    let __result: {} = 'heng_fn: {{\n", ret));
+        let (body_stmts, tail) =
+            if matches!(f.body.last(), Some(Stmt::Return { value: Some(_), .. })) {
+                let mut v = f.body.clone();
+                let tail_expr = match v.last_mut() {
+                    Some(Stmt::Return {
+                        value: Some(val), ..
+                    }) => {
+                        let e = val.clone();
+                        v.pop();
+                        Some(e)
                     }
-                    None => fallback_tail = Some("    todo!()\n".to_string()),
-                }
-            }
-        }
-    }
-    if let Some(code) = &result_binding {
-        out.push_str(code);
-    }
+                    _ => None,
+                };
+                (gen_block(&ctx, &v, 2), tail_expr)
+            } else {
+                (gen_block(&ctx, &f.body, 2), None)
+            };
+        out.push_str(&body_stmts);
 
-    // ---- ensures 断言 ----
-    for ens in &f.contract.ensures {
-        if ens.is_err_branch {
-            continue;
-        }
-        let body_text = match ens.text.split(" implies ").nth(1) {
-            Some(b) => b.trim(),
-            None => ens.text.trim(),
+        let tail_expr = match &tail {
+            Some(e) => Some(gen_expr(&ctx, e)),
+            None => ok_type_from_return(hir, f.return_type.as_deref())
+                .map(|t| format!("Ok({})", zero_value(hir, &t))),
         };
-        let body_text = replace_ident(body_text, "result", "__result");
-        let head = format!("function {} ensures violated: {}", f.name, ens.text);
-        let context = fn_context(&f.name, "ensures", &params);
-        let expr = gen_expr(&ctx, &parse_expr_text(&body_text));
-        if is_result && result_binding.is_some() {
-            let _ = writeln!(out, "    if __result.is_ok() {{");
+        match tail_expr {
+            Some(expr) => {
+                out.push_str(&format!("        let __tail = {};\n", expr));
+                for ens in &f.contract.ensures {
+                    if ens.is_err_branch {
+                        continue;
+                    }
+                    let body_text = match ens.text.split(" implies ").nth(1) {
+                        Some(b) => b.trim(),
+                        None => ens.text.trim(),
+                    };
+                    let body_text = replace_ident(body_text, "result", "__tail");
+                    let head = format!("function {} ensures violated: {}", f.name, ens.text);
+                    let context = fn_context(&f.name, "ensures", &params);
+                    let expr = gen_expr(&ctx, &parse_expr_text(&body_text));
+                    let _ = writeln!(out, "        if __tail.is_ok() {{");
+                    let _ = writeln!(
+                        out,
+                        "            crate::runtime::assert_or_panic({}, {:?}, &{});",
+                        expr, head, context
+                    );
+                    out.push_str("        }\n");
+                }
+                out.push_str("        break 'heng_fn __tail;\n");
+            }
+            None => out.push_str("        todo!()\n"),
+        }
+        out.push_str("    };\n");
+
+        // 失败契约在统一出口执行（此时 `__result` 是返回前的最终结果）。
+        for ens in &f.contract.ensures {
+            if !ens.is_err_branch {
+                continue;
+            }
+            let body_text = match ens.text.split(" implies ").nth(1) {
+                Some(b) => b.trim(),
+                None => ens.text.trim(),
+            };
+            let body_text = replace_ident(body_text, "result", "__result");
+            let head = format!("function {} ensures violated: {}", f.name, ens.text);
+            let context = fn_context(&f.name, "ensures", &params);
+            let expr = gen_expr(&ctx, &parse_expr_text(&body_text));
+            let _ = writeln!(out, "    if __result.is_err() {{");
             let _ = writeln!(
                 out,
                 "        crate::runtime::assert_or_panic({}, {:?}, &{});",
                 expr, head, context
             );
             out.push_str("    }\n");
-        } else {
+        }
+        out.push_str("    __result\n");
+    } else {
+        let (body_stmts, tail) =
+            if matches!(f.body.last(), Some(Stmt::Return { value: Some(_), .. })) {
+                let mut v = f.body.clone();
+                let tail_expr = match v.last_mut() {
+                    Some(Stmt::Return {
+                        value: Some(val), ..
+                    }) => {
+                        let e = val.clone();
+                        v.pop();
+                        Some(e)
+                    }
+                    _ => None,
+                };
+                (gen_block(&ctx, &v, 1), tail_expr)
+            } else {
+                (gen_block(&ctx, &f.body, 1), None)
+            };
+        out.push_str(&body_stmts);
+        let mut result_ready = false;
+        match &tail {
+            Some(e) if ret != "()" => {
+                out.push_str(&format!("    let __result = {};\n", gen_expr(&ctx, e)));
+                result_ready = true;
+            }
+            Some(_) => out.push_str("    todo!()\n"),
+            None if ret != "()" => out.push_str("    todo!()\n"),
+            None => {}
+        }
+
+        // ---- ensures 断言（非 Result：无成功/失败分支，直接断言）----
+        for ens in &f.contract.ensures {
+            if ens.is_err_branch {
+                continue;
+            }
+            let body_text = match ens.text.split(" implies ").nth(1) {
+                Some(b) => b.trim(),
+                None => ens.text.trim(),
+            };
+            let body_text = replace_ident(body_text, "result", "__result");
+            let head = format!("function {} ensures violated: {}", f.name, ens.text);
+            let context = fn_context(&f.name, "ensures", &params);
+            let expr = gen_expr(&ctx, &parse_expr_text(&body_text));
             let _ = writeln!(
                 out,
                 "    crate::runtime::assert_or_panic({}, {:?}, &{});",
                 expr, head, context
             );
         }
-    }
 
-    if let Some(code) = fallback_tail {
-        out.push_str(&code);
-    } else if result_binding.is_some() && ret != "()" {
-        out.push_str("    __result\n");
+        if result_ready && ret != "()" {
+            out.push_str("    __result\n");
+        }
     }
     out.push_str("}\n\n");
     out
@@ -1519,6 +1623,12 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
         error_type: error_type_of(hir, r),
         option_bindings: r.context.iter().map(|c| c.name.clone()).collect(),
         function_names: hir.functions.iter().map(|f| f.name.clone()).collect(),
+        exit_label: if ret.starts_with("Result<") {
+            Some("'heng_rule".to_string())
+        } else {
+            None
+        },
+        in_transaction: false,
     };
 
     // ---- requires 断言（仅 Runtime 类需要运行时断言）----
@@ -1579,84 +1689,167 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
     }
 
     // ---- impl 体 ----
-    // 末条 `return X;` 改写成尾表达式 `X`（放在 ensures 之后），
-    // 否则 Rust 认为函数返回 `()`，或 ensures 落在尾表达式之后成为语法错误。
-    let (body_stmts, tail) = if matches!(r.body.last(), Some(Stmt::Return { value: Some(_), .. })) {
-        let mut v = r.body.clone();
-        let tail_expr = match v.last_mut() {
-            Some(Stmt::Return {
-                value: Some(val), ..
-            }) => {
-                let e = val.clone();
-                v.pop();
-                Some(e)
-            }
-            _ => None,
-        };
-        (gen_block(&ctx, &v, 1), tail_expr)
-    } else {
-        (gen_block(&ctx, &r.body, 1), None)
-    };
-    out.push_str(&body_stmts);
-
-    // ---- 结果绑定 ----
-    // 结果先绑定成 `__result`：ensures 需要看到结果，
-    // `result.is_ok() implies ...` 只在成功时成立。
+    // 返回 `Result` 的 rule 用带标签的块形成统一结果出口：`return` / `raise` /
+    // `on_abort` 的返回都先落到出口；成功契约留在块内尾部（局部变量可见），
+    // 失败契约在出口执行（重读实际状态）。
     let is_result = ret.starts_with("Result<");
     let mut result_binding: Option<String> = None;
     let mut fallback_tail: Option<String> = None;
-    match &tail {
-        Some(e) => {
-            if ret == "()" {
-                // 未声明返回类型却返回值：无法推断错误类型，交给前端检查。
-                fallback_tail =
-                    Some("    // 警告: rule 未声明返回类型却返回了值\n    todo!()\n".to_string());
-            } else {
-                result_binding = Some(format!("    let __result = {};\n", gen_expr(&ctx, e)));
-            }
-        }
-        None => {
-            if ret != "()" {
-                // 函数体没有以 return 结尾：按返回类型给出零值（前端可另行提示）。
-                match ok_type_of(hir, r) {
-                    Some(t) => {
-                        result_binding = Some(format!(
-                            "    // 警告: rule 未显式返回，生成零值\n    let __result = Ok({});\n",
-                            zero_value(hir, &t)
-                        ));
+    if is_result {
+        out.push_str(&format!("    let __result: {} = 'heng_rule: {{\n", ret));
+        let (body_stmts, tail) =
+            if matches!(r.body.last(), Some(Stmt::Return { value: Some(_), .. })) {
+                let mut v = r.body.clone();
+                let tail_expr = match v.last_mut() {
+                    Some(Stmt::Return {
+                        value: Some(val), ..
+                    }) => {
+                        let e = val.clone();
+                        v.pop();
+                        Some(e)
                     }
-                    None => fallback_tail = Some("    todo!()\n".to_string()),
+                    _ => None,
+                };
+                (gen_block(&ctx, &v, 2), tail_expr)
+            } else {
+                (gen_block(&ctx, &r.body, 2), None)
+            };
+        out.push_str(&body_stmts);
+
+        let tail_expr = match &tail {
+            Some(e) => Some(gen_expr(&ctx, e)),
+            None => ok_type_of(hir, r).map(|t| format!("Ok({})", zero_value(hir, &t))),
+        };
+        match tail_expr {
+            Some(expr) => {
+                out.push_str(&format!("        let __tail = {};\n", expr));
+                for ens in &r.contract.ensures {
+                    if ens.is_err_branch {
+                        continue;
+                    }
+                    if let Some(text) = rewrite_ensures(hir, r, &ens.text) {
+                        out.push_str("        if __tail.is_ok() {\n");
+                        out.push_str(&format!(
+                            "            crate::runtime::assert_or_panic({}, \"ensures violated: {}\", &{});\n",
+                            text,
+                            ens.text,
+                            ctx_context(r, "ensures", &[], &snapshot_names(r))
+                        ));
+                        out.push_str("        }\n");
+                    }
+                }
+                out.push_str("        break 'heng_rule __tail;\n");
+            }
+            None => out.push_str("        todo!()\n"),
+        }
+        out.push_str("    };\n");
+        result_binding = Some(String::new());
+    } else {
+        // 末条 `return X;` 改写成尾表达式 `X`（放在 ensures 之后）。
+        let (body_stmts, tail) =
+            if matches!(r.body.last(), Some(Stmt::Return { value: Some(_), .. })) {
+                let mut v = r.body.clone();
+                let tail_expr = match v.last_mut() {
+                    Some(Stmt::Return {
+                        value: Some(val), ..
+                    }) => {
+                        let e = val.clone();
+                        v.pop();
+                        Some(e)
+                    }
+                    _ => None,
+                };
+                (gen_block(&ctx, &v, 1), tail_expr)
+            } else {
+                (gen_block(&ctx, &r.body, 1), None)
+            };
+        out.push_str(&body_stmts);
+        match &tail {
+            Some(e) => {
+                if ret == "()" {
+                    // 未声明返回类型却返回值：无法推断错误类型，交给前端检查。
+                    fallback_tail = Some(
+                        "    // 警告: rule 未声明返回类型却返回了值\n    todo!()\n".to_string(),
+                    );
+                } else {
+                    out.push_str(&format!("    let __result = {};\n", gen_expr(&ctx, e)));
+                    result_binding = Some(String::new());
+                }
+            }
+            None => {
+                if ret != "()" {
+                    // 函数体没有以 return 结尾：按返回类型给出零值（前端可另行提示）。
+                    match ok_type_of(hir, r) {
+                        Some(t) => {
+                            out.push_str(&format!(
+                                "    // 警告: rule 未显式返回，生成零值\n    let __result = Ok({});\n",
+                                zero_value(hir, &t)
+                            ));
+                            result_binding = Some(String::new());
+                        }
+                        None => fallback_tail = Some("    todo!()\n".to_string()),
+                    }
                 }
             }
         }
     }
-    if let Some(code) = &result_binding {
-        out.push_str(code);
-    }
 
-    // ---- ensures 断言 ----
-    for ens in &r.contract.ensures {
-        if let Some(text) = rewrite_ensures(hir, r, &ens.text) {
-            if ens.is_err_branch {
-                // 失败分支的 ensures 要在「返回错误」时检查；失败路径是早退，
-                // 断言点不可达，因此这里不检查（否则会在成功路径上误报）。
+    // ---- 失败分支 ensures ----
+    // 状态取统一出口处的实际持久化值：重读实体，而不是复用写调用的参数。
+    if is_result {
+        for ens in &r.contract.ensures {
+            if !ens.is_err_branch {
                 continue;
             }
-            let assertion = format!(
-                "crate::runtime::assert_or_panic({}, \"ensures violated: {}\", &{});\n",
-                text,
-                ens.text,
-                ctx_context(r, "ensures", &[], &snapshot_names(r))
-            );
-            if is_result && result_binding.is_some() {
-                // `result.is_ok() implies X`：只在成功时断言 X。
-                out.push_str("    if __result.is_ok() {\n");
-                out.push_str("        ");
-                out.push_str(&assertion);
-                out.push_str("    }\n");
-            } else {
-                out.push_str("    ");
-                out.push_str(&assertion);
+            match rewrite_err_ensures(hir, r, &ens.text) {
+                Some(code) => {
+                    out.push_str("    if __result.is_err() {\n");
+                    for read in &code.reads {
+                        out.push_str(read);
+                    }
+                    let assertion = format!(
+                        "crate::runtime::assert_or_panic({}, \"ensures violated: {}\", &{});\n",
+                        code.expr, ens.text, code.context
+                    );
+                    if code.before_guards.is_empty() {
+                        out.push_str(&format!("        {}", assertion));
+                    } else {
+                        // 前状态不存在时无所谓“保持”，失败契约视为空真。
+                        let guards: Vec<String> = code
+                            .before_guards
+                            .iter()
+                            .map(|s| format!("{}.is_some()", s))
+                            .collect();
+                        out.push_str(&format!("        if {} {{\n", guards.join(" && ")));
+                        out.push_str(&format!("            {}", assertion));
+                        out.push_str("        }\n");
+                    }
+                    out.push_str("    }\n");
+                }
+                None => {
+                    // 静态检查（E401/E405）本应拦住：这里显式失败，绝不静默跳过。
+                    out.push_str(&format!(
+                        "    compile_error!(\"ensures 不可验证: {}\");\n",
+                        ens.text.replace('"', "'")
+                    ));
+                }
+            }
+        }
+    }
+
+    // ---- 成功分支 ensures（非 Result；Result 已在块内尾部分支处理）----
+    if !is_result {
+        for ens in &r.contract.ensures {
+            if ens.is_err_branch {
+                continue;
+            }
+            if let Some(text) = rewrite_ensures(hir, r, &ens.text) {
+                out.push_str(&format!(
+                    "    crate::runtime::assert_or_panic({}, \"ensures violated: {}\", &{});\n",
+                    text,
+                    ens.text,
+                    ctx_context(r, "ensures", &[], &snapshot_names(r))
+                ));
             }
         }
     }
@@ -1785,8 +1978,133 @@ fn rewrite_ensures(hir: &HirProgram, r: &HirRule, text: &str) -> Option<String> 
         error_type: error_type_of(hir, r),
         option_bindings: r.context.iter().map(|c| c.name.clone()).collect(),
         function_names: hir.functions.iter().map(|f| f.name.clone()).collect(),
+        exit_label: None,
+        in_transaction: false,
     };
     Some(gen_expr(&ctx, &expr))
+}
+
+/// 失败分支 ensures 的生成结果：出口处重读实际状态的语句 + 断言表达式 + 上下文。
+struct ErrEnsuresCode {
+    reads: Vec<String>,
+    expr: String,
+    context: String,
+    /// 引用的 before 快照；任一不存在时失败契约视为空真（没有可保持的前状态）。
+    before_guards: Vec<String>,
+}
+
+/// 重写失败分支 ensures：`*_after` 不再由写调用参数合成，而是出口处重读的实际状态。
+///
+/// 返回 `None` 表示无法定位重读来源（静态检查 E401/E405 本应拦截）。
+fn rewrite_err_ensures(hir: &HirProgram, r: &HirRule, text: &str) -> Option<ErrEnsuresCode> {
+    let body = match text.split(" implies ").nth(1) {
+        Some(b) => b.trim(),
+        None => text.trim(),
+    };
+    let ctx = CodegenCtx {
+        hir,
+        rule_name: r.name.clone(),
+        param_types: r
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.ty.clone()))
+            .collect(),
+        error_type: error_type_of(hir, r),
+        option_bindings: r.context.iter().map(|c| c.name.clone()).collect(),
+        function_names: hir.functions.iter().map(|f| f.name.clone()).collect(),
+        exit_label: None,
+        in_transaction: false,
+    };
+    let mut rewritten = body.to_string();
+    let mut reads: Vec<String> = Vec::new();
+    let mut after_bindings: Vec<String> = Vec::new();
+    let mut before_guards: Vec<String> = Vec::new();
+    for c in &r.context {
+        let base = match c.name.strip_suffix("_before") {
+            Some(b) => b.to_string(),
+            None => continue,
+        };
+        // `X_before` 是 Option：改用快照副本，并先解包再取字段。
+        let before = format!("{}_before", base);
+        let snap = format!("__snap_{}", before);
+        if rewritten.contains(&before) && !before_guards.contains(&snap) {
+            before_guards.push(snap.clone());
+        }
+        rewritten = rewritten.replace(&before, &snap);
+        rewritten = rewritten.replace(
+            &format!("{}.", snap),
+            &format!("{}.as_ref().unwrap().", snap),
+        );
+        let after = format!("{}_after", base);
+        if !rewritten.contains(&after) {
+            continue;
+        }
+        let entity = c.entity.clone()?;
+        let binding = format!("__after_{}", base);
+        rewritten = replace_after_refs(&rewritten, &after, &binding);
+        if after_bindings.contains(&binding) {
+            continue;
+        }
+        let key = c
+            .args
+            .first()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| "0".to_string());
+        reads.push(format!(
+            "        let {}: Option<{}> = match ctx.{}().get({}) {{\n            Ok(v) => v,\n            Err(e) => crate::runtime::contract_snapshot_failed(\"{}\", e),\n        }};\n",
+            binding,
+            schema_struct_name(&entity),
+            snake(&entity),
+            key_as_i64(&ctx, &key),
+            r.name
+        ));
+        after_bindings.push(binding);
+    }
+    let expr = gen_expr(&ctx, &parse_expr_text(&rewritten));
+    let context = if after_bindings.is_empty() {
+        format!("format!(\"rule={} phase=ensures(err)\")", r.name)
+    } else {
+        let items: Vec<String> = after_bindings.iter().map(|b| format!("&{}", b)).collect();
+        format!(
+            "format!(\"rule={} phase=ensures(err) after={{:?}}\", ({}))",
+            r.name,
+            items.join(", ")
+        )
+    };
+    Some(ErrEnsuresCode {
+        reads,
+        expr,
+        context,
+        before_guards,
+    })
+}
+
+/// 把 `X_after.field` / `X_after` 替换成出口处重读的快照。
+fn replace_after_refs(text: &str, after: &str, binding: &str) -> String {
+    let mut out = text.to_string();
+    let mut idx = 0;
+    while let Some(pos) = out[idx..].find(after) {
+        let start = idx + pos;
+        let mut end = start + after.len();
+        let mut field: Option<String> = None;
+        if out[end..].starts_with('.') {
+            let rest = &out[end + 1..];
+            let field_len = rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            if field_len > 0 {
+                field = Some(rest[..field_len].to_string());
+                end = end + 1 + field_len;
+            }
+        }
+        let replacement = match &field {
+            Some(f) => format!("{}.as_ref().unwrap().{}", binding, f),
+            None => format!("{}.as_ref().unwrap()", binding),
+        };
+        out = format!("{}{}{}", &out[..start], replacement, &out[end..]);
+        idx = start + replacement.len();
+    }
+    out
 }
 
 /// runtime 源码（复制进生成项目，使生成项目零依赖）。
@@ -2726,6 +3044,8 @@ mod tests {
             error_type: String::new(),
             option_bindings: std::collections::HashSet::new(),
             function_names: std::collections::HashSet::new(),
+            exit_label: None,
+            in_transaction: false,
         };
         let e = Expr::Path {
             segments: vec!["ReservationStatus".into(), "Reserved".into()],
@@ -2743,6 +3063,8 @@ mod tests {
             error_type: String::new(),
             option_bindings: std::collections::HashSet::new(),
             function_names: std::collections::HashSet::new(),
+            exit_label: None,
+            in_transaction: false,
         };
         let e = Expr::Binary {
             op: crate::expr::BinOp::Ge,
@@ -2763,6 +3085,8 @@ mod tests {
             error_type: String::new(),
             option_bindings: std::collections::HashSet::new(),
             function_names: std::collections::HashSet::new(),
+            exit_label: None,
+            in_transaction: false,
         };
         let s = Stmt::Let {
             name: "next_qty".into(),
@@ -2782,6 +3106,8 @@ mod tests {
             error_type: String::new(),
             option_bindings: std::collections::HashSet::new(),
             function_names: std::collections::HashSet::new(),
+            exit_label: None,
+            in_transaction: false,
         }
     }
 

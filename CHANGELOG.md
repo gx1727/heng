@@ -10,6 +10,7 @@
 
 ### Added
 
+- **失败路径契约真正执行**：`rule` / `function` 的 `result.is_err() implies ...` 不再是“暂不检查”。返回 `Result` 的 rule/function 用带标签的块形成统一结果出口，提前 `return Err`、`raise`、`or raise` 与 `on_abort` 返回都先落到出口再执行失败分支 ensures；失败分支的 `*_after` 由出口处**重读实际持久化状态**得到，不再复用写调用参数。成功分支 ensures 仍在正常返回路径执行（局部变量可见）。契约快照读取失败按后端故障语义立即失败。
 - **LSP 项目级诊断接入三类程序级检查**：`service`（`E602`–`E610`）、`function`（`E701`–`E704`）与模块可见性（`E801`–`E806`、`W120`）现在在 `hengc lsp` 里也会报出，与 `hengc check` 同口径（一致性测试锁定 `code|rule|line` 集合相等）。诊断按名字归属到相关文件（漏 `import` 的 `E803` 落在引用方文件）；`W110` 需工程清单，LSP 不报。
 - **`import … as` 别名与限定访问**：`import models as m;`（命名空间式导入，只能用 `m.X`；不引入未限定名）；限定访问在类型位置（`m.Qty`、`Option<m.Qty>`、`Id<m.Sku>`）、表达式（`m.OrderStatus.Placed`、`m.Doubled(x)`）与 `service` 路由（`-> m.PlaceOrder`）都可用；限定引用天然消歧（不再触发 `E804`）。新诊断 `E806_UNKNOWN_QUALIFIER`；`E805` 扩展为 import 绑定冲突（重复模块 / 重名别名 / 别名与模块名撞名）。
 - **模块与可见性**：`pub` 前缀导出 `type` / `schema`（整块实体）/ `state` / `enum` / `rule` / `function`；`import <模块>;` 引入该模块的导出名。新诊断 `E801_UNKNOWN_MODULE`、`E802_PRIVATE_ACCESS`、`E803_MISSING_IMPORT`、`E804_IMPORT_CONFLICT`、`E805_DUPLICATE_MODULE`、`W120_UNUSED_IMPORT`；`hengc check` 与 `hengc build` 闸门都会报。
@@ -50,7 +51,7 @@
 
 ### Known limitations
 
-- 失败路径（`result.is_err() implies X`）的 `ensures` 暂不检查：失败路径是早退，断言点不可达。计划在后续版本用带标签的块重构 rule 函数。
+- 失败路径 `ensures` 的 `*_after` 只覆盖 context 里带 `*_before` 快照的实体；缺少快照的失败契约仍由 `E401` 拦截。
 - 表达式层没有闭包 / 字符串插值 / 列表字面量；没有模块 `import`；没有用户自定义泛型与 trait。
 - `for` 只覆盖整型区间与 `List<T>` 值，不做类型推断。
 - 精炼类型在生成代码里是 `i64` 别名（`Quantity` 与 `StockQty` 在类型层不区分）；领域 ID 是真正的 newtype。

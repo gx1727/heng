@@ -183,6 +183,151 @@ rule Failure(sku_id: SkuId): Result<Int, E> {
     );
 }
 
+fn run_binary(bin: &Path) -> std::process::Output {
+    Command::new(bin).output().unwrap()
+}
+
+/// 失败分支 `ensures` 的公共源码骨架（状态保持：`sku_after.qty == sku_before.qty`）。
+fn error_ensures_source(impl_body: &str) -> String {
+    format!(
+        r#"
+type SkuId = Id<Sku>;
+type Qty = Int;
+schema {{ Sku {{ id: SkuId; qty: Qty; version: Int; }} }}
+enum E {{ Boom; }}
+
+rule Check(sku_id: SkuId, qty: Qty): Result<Int, E> {{
+  context {{ sku_before = db.Sku.get(sku_id); }}
+  contract {{
+    checks {{ sku_before.is_some(); }}
+    ensures(result.is_err() implies sku_after.qty == sku_before.qty);
+  }}
+  effects {{ read(db.Sku, by: sku_id); write(db.Sku, by: sku_id); }}
+  impl @ai {{
+{impl_body}
+  }}
+}}
+"#,
+        impl_body = impl_body
+    )
+}
+
+#[test]
+fn early_error_return_enforces_error_ensures() {
+    let dir = std::env::temp_dir().join("hengc-behavior-early-error");
+    let bin = build_source(
+        &dir,
+        &error_ensures_source("    db.Sku.set_qty(id: sku_id, qty: 999);\n    return Err(E.Boom);"),
+    );
+    let out = run_binary(&bin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "提前 Err 破坏了状态保持，错误分支 ensures 必须失败\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("ensures violated"),
+        "缺少 ensures 诊断\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+#[test]
+fn error_ensures_pass_when_state_preserved() {
+    let dir = std::env::temp_dir().join("hengc-behavior-error-preserved");
+    let bin = build_source(
+        &dir,
+        &error_ensures_source("    db.Sku.set_qty(id: sku_id, qty: 1);\n    return Err(E.Boom);"),
+    );
+    let out = run_binary(&bin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "状态保持正确时不应误报\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("Err("), "应返回业务错误\nstdout: {stdout}");
+}
+
+#[test]
+fn transaction_raise_enforces_error_ensures_after_rollback() {
+    // 回滚后状态保持 → 通过。
+    let dir = std::env::temp_dir().join("hengc-behavior-tx-error-ok");
+    let bin = build_source(
+        &dir,
+        &error_ensures_source(
+            "    transaction {\n      db.Sku.set_qty(id: sku_id, qty: 999);\n      raise E.Boom;\n    } on_abort(e) { return Err(e); }",
+        ),
+    );
+    let out = run_binary(&bin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "回滚后状态已保持，不应报错\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("Err("), "应返回业务错误\nstdout: {stdout}");
+
+    // on_abort 篡改状态 → 错误分支 ensures 必须失败。
+    let dir = std::env::temp_dir().join("hengc-behavior-tx-error-tampered");
+    let bin = build_source(
+        &dir,
+        &error_ensures_source(
+            "    transaction {\n      db.Sku.set_qty(id: sku_id, qty: 999);\n      raise E.Boom;\n    } on_abort(e) {\n      db.Sku.set_qty(id: sku_id, qty: 42);\n      return Err(e);\n    }",
+        ),
+    );
+    let out = run_binary(&bin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "on_abort 篡改状态后错误分支 ensures 必须失败\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("ensures violated"),
+        "缺少 ensures 诊断\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+#[test]
+fn function_error_return_enforces_error_ensures() {
+    let dir = std::env::temp_dir().join("hengc-behavior-function-error");
+    let bin = build_source(
+        &dir,
+        r#"
+enum E { Bad; }
+
+function Guard(n: Int): Result<Int, E> {
+  contract { ensures(result.is_err() implies n == 0); }
+  impl {
+    if (n > 0) {
+      return Err(E.Bad);
+    }
+    return Ok(n);
+  }
+}
+
+rule Trigger(): Result<Int, E> {
+  impl {
+    let r = Guard(5);
+    return r;
+  }
+}
+"#,
+    );
+    let out = run_binary(&bin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "function 提前 Err 不能绕过错误分支 ensures\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("ensures violated"),
+        "缺少 ensures 诊断\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
 const GENERATED_TRANSACTION_FAILURE_TESTS: &str = r#"
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};

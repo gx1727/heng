@@ -86,6 +86,11 @@ pub fn transaction_rollback_failed<E: fmt::Debug>(
     )
 }
 
+/// 失败分支契约所需的实际状态读取失败：无法验证返回前状态时立即失败，不得静默放过。
+pub fn contract_snapshot_failed(rule: &str, error: DbError) -> ! {
+    panic!("rule {} ensures snapshot read failed: {}", rule, error)
+}
+
 /// 表结构描述。
 #[derive(Debug, Clone)]
 pub struct TableSchema {

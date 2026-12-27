@@ -42,6 +42,8 @@ fn strips_qualified_path_in_expr() {
         error_type: String::new(),
         option_bindings: std::collections::HashSet::new(),
         function_names: std::collections::HashSet::new(),
+        exit_label: None,
+        in_transaction: false,
     };
     assert_eq!(hengc::codegen::gen_expr(&ctx, &e), "OrderStatus::Placed");
 }
@@ -62,6 +64,8 @@ fn strips_qualified_call_in_expr() {
         error_type: String::new(),
         option_bindings: std::collections::HashSet::new(),
         function_names: names,
+        exit_label: None,
+        in_transaction: false,
     };
     assert_eq!(hengc::codegen::gen_expr(&ctx, &e), "doubled(3)");
 }

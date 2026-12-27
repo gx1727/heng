@@ -159,7 +159,7 @@ rule ReserveStock(sku_id: SkuId, order_id: OrderId, qty: Quantity)
 3. **契约欠覆盖**：impl 里有写操作，但 `ensures` 未覆盖对应 after 状态 → **E405**（`AFTER_SNAPSHOT_MISSING`）。这正是「防止 AI 悄悄改了数据却没写不变量」的关键闸门。
 4. **`requires`**：调用点参数是常量时可静态检查；否则运行时断言于被调函数入口。
 5. **`checks`**：运行时断言（依赖 DB 状态，不可能静态）。
-6. **`ensures`**：事务提交后断言；失败即回滚并返回错误。
+6. **`ensures`**：成功分支在正常返回路径断言（after 由写参数合成）；失败分支在失败返回路径断言（after 取出口处重读的实际状态）；失败即回滚并返回错误。
 7. **状态跃迁**：只能经 `transition(cur, next, expected_version: v)`；目标不在 `state.transitions` → **E101**（编译期）；缺 `expected_version`/`when` → **W102**。
 8. **事务**：`transaction { ... }` 内禁止 `return`，业务失败走 `raise` 并尝试回滚；缺 `on_abort` 或块内 `return` → **E301**（编译期）。后端 `begin` / `commit` / `rollback` 错误必须显式处理：begin 失败不执行事务体，rollback 失败同时报告业务与后端错误，commit 失败只报告明确故障，不承诺已提交或已回滚。
 9. **effects 白名单**：impl 内任何写/事件调用必须在 `effects` 声明 → **E201**；出现 `all`/`many`/范围写 → **E202**。**这是最强的一条编译期护栏。**

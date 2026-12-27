@@ -159,7 +159,8 @@ rule ReserveStock(
     
 - **事务与 Outbox 一致性：** `transaction { ... }` 内业务失败使用 `raise` 触发回滚并由 `on_abort` 统一返回错误，禁止直接 `return` 导致“改一半却返回错误”的不一致。`begin` / `commit` / `rollback` 的后端结果不得忽略：`begin` 失败时不执行事务体或 `commit`；`rollback` 失败时立即失败并同时保留原业务错误与后端错误；`commit` 失败时立即失败并保留 rule、阶段与后端错误，但不宣称事务已提交或已回滚，因为真实提交状态可能不确定。
 
-- **`*_after` 快照来源：** `ensures` 中的 `*_after` 由编译器从 `effects` 声明的写操作**参数合成**——写操作的最终参数即该字段的 after 值（例如 `db.Sku.set_available(available_qty: next_qty)` ⇒ `sku_after.available_qty == next_qty`）。引用了没有写操作支撑的 after 值将报 `E405`；引用的字段无法由写调用参数合成时报 `E401`。
+- **`*_after` 快照来源：** 成功分支的 `ensures` 里，`*_after` 由编译器从 `effects` 声明的写操作**参数合成**——写操作的最终参数即该字段的 after 值（例如 `db.Sku.set_available(available_qty: next_qty)` ⇒ `sku_after.available_qty == next_qty`）。引用了没有写操作支撑的 after 值将报 `E405`；引用的字段无法由写调用参数合成时报 `E401`。
+- **失败分支 `ensures` 的执行时机：** `result.is_err() implies X` 在 rule/function 的失败返回路径执行，覆盖提前 `return Err`、`raise` 与事务 `on_abort` 返回；此时 `*_after` 表示返回调用方之前的**实际持久化状态**（出口处重读），而不是写调用参数。失败分支必须关联 `*_before` 快照，否则报 `E401`；前状态不存在时视为空真；状态读取失败按后端故障语义立即失败。
 
 - **精炼类型是值域保证：** 若参数类型为 `Int(min: 1)`，则被调方可假设该参数 `≥ 1`，调用方有义务传入满足该区间的值。据此，`requires` 中被类型区间**完全蕴含**的前提是冗余的（`W104`），与类型区间**矛盾**的前提永不成立（`E404`），其余前提需在入口做运行时断言。
 
