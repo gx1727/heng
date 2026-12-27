@@ -588,6 +588,9 @@ cargo test -p hengc --test build_behavior  # 运行时故障与控制（F05–F1
 [契约保证矩阵](design/assurance-matrix.md)。真实 PostgreSQL 连接验证需显式配置
 `HENG_PG_URL`，未配置时明确标记未执行。
 
+基于该基准的最小 AI 修复闭环（离线实验协议、契约防篡改验收、三个修复记录）
+见 [AI 修复实验协议](ai-repair-protocol.md)。
+
 ---
 
 ## 8. AI 协同工作流

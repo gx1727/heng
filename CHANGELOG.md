@@ -10,6 +10,7 @@
 
 ### Added
 
+- **最小 AI 修复闭环实验协议**：`crates/hengc/tests/repair_protocol.rs` 固定离线协议（`check --format json` → 初始失败信号 → 仅 impl 修复 → AST 契约指纹防篡改验收 → check/build/spec test/运行），含三个完整修复实验与削弱契约的负向验收（删 ensures / 放宽 effects / 改状态机必被拒）；机器可读记录写入 `target/repair-reports/`，协议、记录与剩余歧义见 `docs/ai-repair-protocol.md`。
 - **故障注入基准与契约保证矩阵**：F01–F10 故障集纳入默认 `cargo test --workspace`（编译期 E101/E201/E301/E401/E405，运行时成功/失败 ensures、事务回滚与后端故障，以及两个负向控制）；新增 `docs/design/assurance-matrix.md`，按“编译期证明 / 运行时断言 / 契约测试 / 当前不保证”列出每条保证的锁定测试与能力空白清单。
 - **失败路径契约真正执行**：`rule` / `function` 的 `result.is_err() implies ...` 不再是“暂不检查”。返回 `Result` 的 rule/function 用带标签的块形成统一结果出口，提前 `return Err`、`raise`、`or raise` 与 `on_abort` 返回都先落到出口再执行失败分支 ensures；失败分支的 `*_after` 由出口处**重读实际持久化状态**得到，不再复用写调用参数。成功分支 ensures 仍在正常返回路径执行（局部变量可见）。契约快照读取失败按后端故障语义立即失败。
 - **LSP 项目级诊断接入三类程序级检查**：`service`（`E602`–`E610`）、`function`（`E701`–`E704`）与模块可见性（`E801`–`E806`、`W120`）现在在 `hengc lsp` 里也会报出，与 `hengc check` 同口径（一致性测试锁定 `code|rule|line` 集合相等）。诊断按名字归属到相关文件（漏 `import` 的 `E803` 落在引用方文件）；`W110` 需工程清单，LSP 不报。
@@ -25,6 +26,10 @@
 ### Changed
 
 - `collect_db_calls` / `collect_outbox_calls` 现在也会扫描 `let` / 赋值语句的 init 值（此前只看表达式语句，`let x = db.Sku.get(..)` 会漏报 E201）。
+
+### Fixed
+
+- **spec 生成的契约测试播种后未 commit**：Memory 后端的 undo 日志在 commit 后才清空，此前 spec 测试播种不 commit，rule 事务回滚会把未提交的种子一并撤销，导致失败契约读到不存在的 after 行。现播种语句统一追加 commit（与 demo 的 seed 行为一致），由修复实验 f07 的 spec test 锁定。
 
 ## [0.1.0] - 2026-12-23
 

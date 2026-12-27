@@ -489,6 +489,14 @@ fn seed_statements(hir: &HirProgram, r: &HirRule) -> Vec<String> {
             fields.join(", ")
         ));
     }
+    if !out.is_empty() {
+        // 播种必须落库：Memory 后端的 undo 日志在 commit 后才清空，
+        // 否则 rule 事务回滚会把未提交的种子一并撤销（与 demo seed 行为一致）。
+        out.push(
+            "    if let Err(e) = app.backend.lock().unwrap().commit() {\n        heng_app::runtime::transaction_backend_failed(\"spec seed\", \"commit\", e);\n    }\n"
+                .to_string(),
+        );
+    }
     out
 }
 
