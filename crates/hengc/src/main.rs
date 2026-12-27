@@ -568,6 +568,24 @@ fn load_programs(paths: &[PathBuf]) -> Result<Vec<ProgramAst>, String> {
     Ok(out)
 }
 
+/// `check` 与 `build` 共用的完整静态检查入口。
+fn check_all_files(
+    files: &[PathBuf],
+    entry: Option<hengc::project::EntryMode>,
+    cache: Option<&mut hengc::cache::CacheFile>,
+) -> (
+    Vec<hengc::diagnostic::Diagnostic>,
+    hengc::checks::CheckStats,
+) {
+    let (mut diags, stats) = hengc::checks::check_files_with_stats(files, cache);
+    // `service` 与 `function` 的程序级检查需要看到全部声明。
+    diags.extend(hengc::checks::service::check_service_files(files, entry));
+    diags.extend(hengc::checks::function::check_function_files(files));
+    diags.extend(hengc::checks::modules::check_module_files(files));
+    hengc::checks::sort_diagnostics(&mut diags);
+    (diags, stats)
+}
+
 fn run_check(
     paths: &[PathBuf],
     format: Format,
@@ -597,12 +615,7 @@ fn run_check(
     } else {
         None
     };
-    let (mut diags, stats) = hengc::checks::check_files_with_stats(&files, cache.as_mut());
-    // `service` 块需要看到全部 rule 与类型声明，因此在合并后的 HIR 上单独检查一次。
-    diags.extend(hengc::checks::service::check_service_files(&files, entry));
-    diags.extend(hengc::checks::function::check_function_files(&files));
-    diags.extend(hengc::checks::modules::check_module_files(&files));
-    hengc::checks::sort_diagnostics(&mut diags);
+    let (diags, stats) = check_all_files(&files, entry, cache.as_mut());
     if use_cache {
         if let Some(c) = cache.as_ref() {
             let _ = hengc::cache::save(&cache_dir, c);
@@ -831,7 +844,36 @@ fn run_build(
     custom_main: Option<&Path>,
     middleware: Option<&Path>,
 ) -> Result<ExitCode, String> {
-    let programs = load_programs(paths)?;
+    let files: Vec<PathBuf> = if paths.is_empty() {
+        collect_heng_files(Path::new("."))
+    } else {
+        paths.to_vec()
+    };
+    if files.is_empty() {
+        return Err("没有可检查的 .heng 文件".to_string());
+    }
+
+    // 与 check 共用完整静态闸门：任何 error 都在代码生成与写文件之前终止构建。
+    let (diags, _) = check_all_files(&files, Some(entry), None);
+    let errors: Vec<_> = diags
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    if !errors.is_empty() {
+        for d in errors {
+            println!(
+                "[line {}] [{}] {} ({}): {}",
+                d.line,
+                d.severity.as_str(),
+                d.code,
+                d.rule,
+                d.message
+            );
+        }
+        return Ok(ExitCode::from(1));
+    }
+
+    let programs = load_programs(&files)?;
     let mut hir = hengc::hir::HirProgram::default();
     for ast in &programs {
         let h = hengc::hir::build_hir(ast);
@@ -852,32 +894,6 @@ fn run_build(
     let seed = hengc::codegen::generate_seed(&hir);
     let service = hengc::codegen::generate_service_with_hooks(&hir, middleware.is_some());
     let functions = hengc::codegen::generate_functions(&hir);
-
-    // 生成前先跑静态闸门：有 error 就不生成，否则会生成编译不过的 Rust，报错难懂。
-    let mut gate: Vec<hengc::diagnostic::Diagnostic> = hengc::checks::service::check_service(&hir);
-    for ast in &programs {
-        hengc::checks::function::check_function_purity(ast, &mut gate);
-        hengc::checks::function::check_loops(ast, &mut gate);
-    }
-    gate.extend(hengc::checks::function::check_function_program(&hir));
-    gate.extend(hengc::checks::modules::check_module_files(paths));
-    let gate_errors: Vec<&hengc::diagnostic::Diagnostic> = gate
-        .iter()
-        .filter(|d| d.severity == hengc::diagnostic::Severity::Error)
-        .collect();
-    if !gate_errors.is_empty() {
-        for d in &gate_errors {
-            println!(
-                "[line {}] [{}] {} ({}): {}",
-                d.line,
-                d.severity.as_str(),
-                d.code,
-                d.rule,
-                d.message
-            );
-        }
-        return Ok(ExitCode::from(1));
-    }
 
     // 写出 cargo 项目（零外部依赖，因此 cargo build 完全离线可用）。
     std::fs::create_dir_all(out_dir.join("src")).map_err(|e| e.to_string())?;
