@@ -119,3 +119,217 @@ fn undeclared_table_is_not_reachable_from_generated_ctx() {
         code
     );
 }
+
+#[test]
+fn transaction_backend_failures_are_not_silent() {
+    let dir = std::env::temp_dir().join("hengc-behavior-transaction-failures");
+    build_source(
+        &dir,
+        r#"
+type SkuId = Id<Sku>;
+schema { Sku { id: SkuId; qty: Int; } }
+enum E { Boom; }
+
+rule Success(sku_id: SkuId): Result<Int, E> {
+  effects { write(db.Sku, by: sku_id); }
+  impl @ai {
+    transaction {
+      db.Sku.insert(id: sku_id, qty: 7) or raise E.Boom;
+    } on_abort(e) { return Err(e); }
+  }
+}
+
+rule Failure(sku_id: SkuId): Result<Int, E> {
+  effects { write(db.Sku, by: sku_id); }
+  impl @ai {
+    transaction {
+      db.Sku.insert(id: sku_id, qty: 7) or raise E.Boom;
+      raise E.Boom;
+    } on_abort(e) { return Err(e); }
+  }
+}
+"#,
+    );
+
+    let out = dir.join("out");
+    let tests_dir = out.join("tests");
+    std::fs::create_dir_all(&tests_dir).unwrap();
+    std::fs::write(
+        tests_dir.join("transaction_failures.rs"),
+        GENERATED_TRANSACTION_FAILURE_TESTS,
+    )
+    .unwrap();
+    let output = Command::new("cargo")
+        .args([
+            "test",
+            "--manifest-path",
+            out.join("Cargo.toml").to_str().unwrap(),
+            "--test",
+            "transaction_failures",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "事务后端故障测试失败:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let generated = std::fs::read_to_string(out.join("src/app.rs")).unwrap();
+    assert!(
+        !generated.contains("let _ = app.backend.lock().unwrap().commit();"),
+        "seed 不得忽略 commit 结果"
+    );
+}
+
+const GENERATED_TRANSACTION_FAILURE_TESTS: &str = r#"
+use std::any::Any;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex};
+
+use heng_app::app::{failure, success, App, E, FailureCtx, SkuId, SuccessCtx};
+use heng_app::runtime::{Backend, DbError, MemoryBackend, Value};
+use heng_app::app::schema;
+
+#[derive(Clone, Copy)]
+enum FailAt {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+#[derive(Clone, Copy)]
+enum RuleKind {
+    Success,
+    Failure,
+}
+
+type Events = Arc<Mutex<Vec<&'static str>>>;
+
+struct FaultBackend {
+    inner: MemoryBackend,
+    fail_at: FailAt,
+    events: Events,
+}
+
+impl FaultBackend {
+    fn failed(&self, stage: &'static str) -> DbError {
+        DbError::Backend(format!("injected {} failure", stage))
+    }
+}
+
+impl Backend for FaultBackend {
+    fn get(&self, table: &str, key: i64) -> Result<Option<Vec<Value>>, DbError> {
+        self.inner.get(table, key)
+    }
+
+    fn insert(&self, table: &str, key: i64, values: Vec<Value>) -> Result<(), DbError> {
+        self.events.lock().unwrap().push("insert");
+        self.inner.insert(table, key, values)
+    }
+
+    fn update(
+        &self,
+        table: &str,
+        key: i64,
+        expected_version: Option<i64>,
+        values: Vec<Value>,
+    ) -> Result<(), DbError> {
+        self.inner.update(table, key, expected_version, values)
+    }
+
+    fn rows(&self, table: &str) -> Result<Vec<Vec<Value>>, DbError> {
+        self.inner.rows(table)
+    }
+
+    fn begin(&self) -> Result<(), DbError> {
+        self.events.lock().unwrap().push("begin");
+        if matches!(self.fail_at, FailAt::Begin) {
+            return Err(self.failed("begin"));
+        }
+        self.inner.begin()
+    }
+
+    fn commit(&self) -> Result<(), DbError> {
+        self.events.lock().unwrap().push("commit");
+        if matches!(self.fail_at, FailAt::Commit) {
+            return Err(self.failed("commit"));
+        }
+        self.inner.commit()
+    }
+
+    fn rollback(&self) -> Result<(), DbError> {
+        self.events.lock().unwrap().push("rollback");
+        if matches!(self.fail_at, FailAt::Rollback) {
+            return Err(self.failed("rollback"));
+        }
+        self.inner.rollback()
+    }
+}
+
+fn invoke(fail_at: FailAt, rule: RuleKind) -> (std::thread::Result<Result<i64, E>>, Events) {
+    let events = Events::default();
+    let backend: Arc<Mutex<dyn Backend>> = Arc::new(Mutex::new(FaultBackend {
+        inner: MemoryBackend::new(schema()),
+        fail_at,
+        events: Arc::clone(&events),
+    }));
+    let mut app = App::new(backend);
+    let result = catch_unwind(AssertUnwindSafe(|| match rule {
+        RuleKind::Success => {
+            let mut ctx = SuccessCtx::new(&mut app);
+            success(&mut ctx, SkuId::new(1))
+        }
+        RuleKind::Failure => {
+            let mut ctx = FailureCtx::new(&mut app);
+            failure(&mut ctx, SkuId::new(1))
+        }
+    }));
+    (result, events)
+}
+
+fn panic_text(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
+    }
+    "unknown panic payload".to_string()
+}
+
+#[test]
+fn begin_failure_stops_body_and_commit() {
+    let (result, events) = invoke(FailAt::Begin, RuleKind::Success);
+    let payload = result.err().expect("begin 故障不得返回业务成功");
+    let message = panic_text(payload.as_ref());
+    assert!(message.contains("Success"), "缺少 rule 上下文: {}", message);
+    assert!(message.contains("begin"), "缺少 begin 阶段: {}", message);
+    assert!(message.contains("injected begin failure"), "丢失后端错误: {}", message);
+    assert_eq!(events.lock().unwrap().as_slice(), &["begin"]);
+}
+
+#[test]
+fn commit_failure_is_visible_with_rule_and_backend_error() {
+    let (result, events) = invoke(FailAt::Commit, RuleKind::Success);
+    let payload = result.err().expect("commit 故障不得返回业务成功");
+    let message = panic_text(payload.as_ref());
+    assert!(message.contains("Success"), "缺少 rule 上下文: {}", message);
+    assert!(message.contains("commit"), "缺少 commit 阶段: {}", message);
+    assert!(message.contains("injected commit failure"), "丢失后端错误: {}", message);
+    assert_eq!(events.lock().unwrap().as_slice(), &["begin", "insert", "commit"]);
+}
+
+#[test]
+fn rollback_failure_preserves_business_and_backend_errors() {
+    let (result, events) = invoke(FailAt::Rollback, RuleKind::Failure);
+    let payload = result.err().expect("rollback 故障不得静默丢失");
+    let message = panic_text(payload.as_ref());
+    assert!(message.contains("Failure"), "缺少 rule 上下文: {}", message);
+    assert!(message.contains("Boom"), "丢失原业务错误: {}", message);
+    assert!(message.contains("rollback"), "缺少 rollback 阶段: {}", message);
+    assert!(message.contains("injected rollback failure"), "丢失后端错误: {}", message);
+    assert_eq!(events.lock().unwrap().as_slice(), &["begin", "insert", "rollback"]);
+}
+"#;

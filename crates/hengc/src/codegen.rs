@@ -802,7 +802,12 @@ fn gen_transaction(
     } else {
         ctx.error_type.clone()
     };
-    out.push_str(&format!("{}ctx.begin();\n", pad));
+    out.push_str(&format!("{}if let Err(e) = ctx.begin() {{\n", pad));
+    out.push_str(&format!(
+        "{}    crate::runtime::transaction_backend_failed(\"{}\", \"begin\", e);\n",
+        pad, ctx.rule_name
+    ));
+    out.push_str(&format!("{}}}\n", pad));
     out.push_str(&format!(
         "{}let tx_result: Result<(), {}> = (|| {{\n",
         pad, err_ty
@@ -811,9 +816,24 @@ fn gen_transaction(
     out.push_str(&format!("{}    Ok(())\n", pad));
     out.push_str("})();\n");
     out.push_str(&format!("{}match tx_result {{\n", pad));
-    out.push_str(&format!("{}    Ok(()) => {{ ctx.commit(); }}\n", pad));
+    out.push_str(&format!("{}    Ok(()) => {{\n", pad));
+    out.push_str(&format!("{}        if let Err(e) = ctx.commit() {{\n", pad));
+    out.push_str(&format!(
+        "{}            crate::runtime::transaction_backend_failed(\"{}\", \"commit\", e);\n",
+        pad, ctx.rule_name
+    ));
+    out.push_str(&format!("{}        }}\n", pad));
+    out.push_str(&format!("{}    }}\n", pad));
     out.push_str(&format!("{}    Err(e) => {{\n", pad));
-    out.push_str(&format!("{}        ctx.rollback();\n", pad));
+    out.push_str(&format!(
+        "{}        if let Err(rollback_error) = ctx.rollback() {{\n",
+        pad
+    ));
+    out.push_str(&format!(
+        "{}            crate::runtime::transaction_rollback_failed(\"{}\", &e, rollback_error);\n",
+        pad, ctx.rule_name
+    ));
+    out.push_str(&format!("{}        }}\n", pad));
     let mut abort_returns = false;
     if let Some(b) = on_abort {
         // 绑定 `on_abort(err)` 的参数名。
@@ -1460,12 +1480,14 @@ fn generate_rule(hir: &HirProgram, r: &HirRule) -> String {
         out.push_str("        }\n");
         out.push_str("        Ok(())\n    }\n");
     }
-    out.push_str("    pub fn begin(&mut self) { let _ = self.backend.lock().unwrap().begin(); }\n");
     out.push_str(
-        "    pub fn commit(&mut self) { let _ = self.backend.lock().unwrap().commit(); }\n",
+        "    pub fn begin(&mut self) -> Result<(), crate::runtime::DbError> { self.backend.lock().unwrap().begin() }\n",
     );
     out.push_str(
-        "    pub fn rollback(&mut self) { let _ = self.backend.lock().unwrap().rollback(); }\n",
+        "    pub fn commit(&mut self) -> Result<(), crate::runtime::DbError> { self.backend.lock().unwrap().commit() }\n",
+    );
+    out.push_str(
+        "    pub fn rollback(&mut self) -> Result<(), crate::runtime::DbError> { self.backend.lock().unwrap().rollback() }\n",
     );
     out.push_str("}\n\n");
 
@@ -1838,7 +1860,9 @@ pub fn generate_seed(hir: &HirProgram) -> String {
         );
     }
     // 播种完成后提交，避免后续 rule 的回滚把种子数据也撤销。
-    out.push_str("    let _ = app.backend.lock().unwrap().commit();\n");
+    out.push_str("    if let Err(e) = app.backend.lock().unwrap().commit() {\n");
+    out.push_str("        crate::runtime::transaction_backend_failed(\"seed\", \"commit\", e);\n");
+    out.push_str("    }\n");
     out.push_str("}\n\n");
     out
 }

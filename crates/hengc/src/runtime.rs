@@ -69,6 +69,23 @@ impl fmt::Display for DbError {
 
 impl std::error::Error for DbError {}
 
+/// 后端事务控制失败：没有可靠的业务错误映射时立即失败，并保留阶段与原始错误。
+pub fn transaction_backend_failed(rule: &str, stage: &str, error: DbError) -> ! {
+    panic!("rule {} transaction {} failed: {}", rule, stage, error)
+}
+
+/// 回滚也失败时同时保留原业务错误与后端错误，不用其中一个覆盖另一个。
+pub fn transaction_rollback_failed<E: fmt::Debug>(
+    rule: &str,
+    business_error: E,
+    rollback_error: DbError,
+) -> ! {
+    panic!(
+        "rule {} transaction business error {:?}; rollback failed: {}",
+        rule, business_error, rollback_error
+    )
+}
+
 /// 表结构描述。
 #[derive(Debug, Clone)]
 pub struct TableSchema {
