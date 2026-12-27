@@ -187,6 +187,89 @@ fn run_binary(bin: &Path) -> std::process::Output {
     Command::new(bin).output().unwrap()
 }
 
+/// F05/F10 骨架：成功路径写入 `qty = 1`，契约声称 after 值等于 `expected_qty`。
+fn success_ensures_source(expected_qty: &str) -> String {
+    format!(
+        r#"
+type SkuId = Id<Sku>;
+type Qty = Int;
+schema {{ Sku {{ id: SkuId; qty: Qty; version: Int; }} }}
+enum E {{ Boom; }}
+
+rule Check(sku_id: SkuId): Result<Int, E> {{
+  context {{ sku_before = db.Sku.get(sku_id); }}
+  contract {{
+    checks {{ sku_before.is_some(); }}
+    ensures(result.is_ok() implies sku_after.qty == {expected_qty});
+  }}
+  effects {{ read(db.Sku, by: sku_id); write(db.Sku, by: sku_id); }}
+  impl @ai {{
+    db.Sku.set_qty(id: sku_id, qty: 1);
+    return Ok(0);
+  }}
+}}
+"#
+    )
+}
+
+/// F05：成功路径写后状态与契约不符 → 成功分支 ensures 必须失败，且带契约上下文。
+#[test]
+fn success_ensures_detects_wrong_written_state() {
+    let dir = std::env::temp_dir().join("hengc-behavior-success-ensures");
+    let bin = build_source(&dir, &success_ensures_source("999"));
+    let out = run_binary(&bin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "写后状态违反成功契约时必须失败\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("ensures violated"),
+        "失败信号必须是 ensures 断言而不是任意 panic\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("sku_after.qty == 999"),
+        "诊断应包含具体契约文本\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+/// F10（兼 F05 合法控制）：合法实现检查、构建、运行契约断言全部通过。
+#[test]
+fn valid_implementation_passes_check_build_and_contract_assertions() {
+    let dir = std::env::temp_dir().join("hengc-behavior-valid-control");
+    let src = success_ensures_source("1");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("app.heng");
+    std::fs::write(&f, &src).unwrap();
+
+    let check = hengc()
+        .args(["check", f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        check.status.code(),
+        Some(0),
+        "合法实现 check 必须通过\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let bin = build_source(&dir, &src);
+    let out = run_binary(&bin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "合法实现运行契约断言不得误报\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("Ok("),
+        "合法实现应返回业务成功\nstdout: {stdout}"
+    );
+}
+
 /// 失败分支 `ensures` 的公共源码骨架（状态保持：`sku_after.qty == sku_before.qty`）。
 fn error_ensures_source(impl_body: &str) -> String {
     format!(

@@ -10,6 +10,7 @@
 
 ### Added
 
+- **故障注入基准与契约保证矩阵**：F01–F10 故障集纳入默认 `cargo test --workspace`（编译期 E101/E201/E301/E401/E405，运行时成功/失败 ensures、事务回滚与后端故障，以及两个负向控制）；新增 `docs/design/assurance-matrix.md`，按“编译期证明 / 运行时断言 / 契约测试 / 当前不保证”列出每条保证的锁定测试与能力空白清单。
 - **失败路径契约真正执行**：`rule` / `function` 的 `result.is_err() implies ...` 不再是“暂不检查”。返回 `Result` 的 rule/function 用带标签的块形成统一结果出口，提前 `return Err`、`raise`、`or raise` 与 `on_abort` 返回都先落到出口再执行失败分支 ensures；失败分支的 `*_after` 由出口处**重读实际持久化状态**得到，不再复用写调用参数。成功分支 ensures 仍在正常返回路径执行（局部变量可见）。契约快照读取失败按后端故障语义立即失败。
 - **LSP 项目级诊断接入三类程序级检查**：`service`（`E602`–`E610`）、`function`（`E701`–`E704`）与模块可见性（`E801`–`E806`、`W120`）现在在 `hengc lsp` 里也会报出，与 `hengc check` 同口径（一致性测试锁定 `code|rule|line` 集合相等）。诊断按名字归属到相关文件（漏 `import` 的 `E803` 落在引用方文件）；`W110` 需工程清单，LSP 不报。
 - **`import … as` 别名与限定访问**：`import models as m;`（命名空间式导入，只能用 `m.X`；不引入未限定名）；限定访问在类型位置（`m.Qty`、`Option<m.Qty>`、`Id<m.Sku>`）、表达式（`m.OrderStatus.Placed`、`m.Doubled(x)`）与 `service` 路由（`-> m.PlaceOrder`）都可用；限定引用天然消歧（不再触发 `E804`）。新诊断 `E806_UNKNOWN_QUALIFIER`；`E805` 扩展为 import 绑定冲突（重复模块 / 重名别名 / 别名与模块名撞名）。

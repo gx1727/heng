@@ -571,6 +571,22 @@ HENG_PG_URL="host=localhost port=5432 user=postgres password=postgres dbname=hen
 - `requires` 阶段：上下文含 `params=…`。
 - `checks` / `ensures` 阶段：上下文含 `before=…`（`context` 绑定的快照）。
 - 在 `transaction` 里 `raise` 会回滚：事务内做过的写入被撤销后再走 `on_abort`。
+- 失败路径（`result.is_err() implies …`）的 `ensures` 在返回前执行，`*_after` 取出口处重读的实际状态。
+
+### 7.1 故障注入基准与保证矩阵
+
+仓库内置 F01–F10 故障注入基准（编译期 F01–F04、运行时 F05–F08、负向控制 F09–F10），
+默认随 `cargo test --workspace` 运行，无需外部服务。反向测试断言具体诊断码或契约阶段，
+每个核心保证都有合法控制实现。
+
+```bash
+cargo test -p hengc --test build_cmd       # 编译期故障（E101/E201/E301/E401/E405）
+cargo test -p hengc --test build_behavior  # 运行时故障与控制（F05–F10）
+```
+
+每条保证的锁定测试、运行方式与“当前不保证”的能力空白清单见
+[契约保证矩阵](design/assurance-matrix.md)。真实 PostgreSQL 连接验证需显式配置
+`HENG_PG_URL`，未配置时明确标记未执行。
 
 ---
 

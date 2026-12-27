@@ -149,6 +149,16 @@ rule A() {
 "#,
             "E401_CONTRACT_UNVERIFIABLE",
         ),
+        (
+            "after-without-write",
+            r#"
+rule MissingWrite() {
+  contract { ensures(result.is_ok() implies sku_after.qty == 0); }
+  impl @ai {}
+}
+"#,
+            "E405_AFTER_SNAPSHOT_MISSING",
+        ),
     ];
 
     for (name, source, expected_code) in cases {
